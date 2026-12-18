@@ -2,7 +2,7 @@
 
 import React, { useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
-import { Radio, FileAudio, Play, Square, Sparkles, Upload, Loader2, Unplug, AlertTriangle } from "lucide-react";
+import { Radio, FileAudio, Play, Square, Sparkles, Upload, Loader2, Unplug, AlertTriangle, Wifi, Copy, Check } from "lucide-react";
 import { PendantTelemetry, StoredRecording } from "@/types/ambient";
 import { formatDuration } from "@/services/wav";
 
@@ -53,9 +53,20 @@ export function PendantScreen({
 }: PendantScreenProps) {
   const importRef = useRef<HTMLInputElement | null>(null);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
+  const [copiedPw, setCopiedPw] = useState(false);
   const isRecording = telemetry.state === "RECORDING" || telemetry.state === "RECONNECTING";
   const isSaving = telemetry.state === "FINALIZING";
   const rmsPercent = Math.min(100, Math.max(4, Math.round(((telemetry.rms || 0) / 5000) * 100)));
+
+  const copyWifiPassword = async () => {
+    try {
+      await navigator.clipboard.writeText("pendant123");
+      setCopiedPw(true);
+      setTimeout(() => setCopiedPw(false), 1600);
+    } catch {
+      // Clipboard may be unavailable in restricted contexts
+    }
+  };
 
   useEffect(() => {
     if (!lastRecording) {
@@ -282,6 +293,35 @@ export function PendantScreen({
         ) : (
           <p className="text-xs text-titanium">Your recording will appear here once you stop and save.</p>
         )}
+      </div>
+
+      {/* Hardware Connection Tutorial (in-app, no IP links or external redirects) */}
+      <div className="rounded-2xl border border-titanium/15 bg-surface p-4">
+        <div className="mb-2.5 flex items-center justify-between gap-2">
+          <span className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-emeraldAccent">
+            <Wifi className="h-4 w-4" />
+            How to connect your pendant
+          </span>
+          <button
+            type="button"
+            onClick={copyWifiPassword}
+            className="inline-flex items-center gap-1 rounded-lg border border-titanium/25 bg-obsidian/70 px-2 py-1 text-[10px] font-semibold text-ice"
+          >
+            {copiedPw ? <Check className="h-3 w-3 text-emeraldAccent" /> : <Copy className="h-3 w-3" />}
+            {copiedPw ? "Copied" : "Copy password"}
+          </button>
+        </div>
+        <ol className="space-y-1.5 text-xs leading-relaxed text-titanium">
+          <li>1. Power on your pendant and keep it close to your phone.</li>
+          <li>
+            2. Turn <b className="text-ice">Mobile Data off</b> briefly, then join Wi-Fi{" "}
+            <b className="text-ice">AmbientPendant-WiFi</b> (password: <code className="text-ice">pendant123</code>).
+          </li>
+          <li>3. If your phone says <i>No internet</i>, tap <b className="text-ice">Stay connected</b>.</li>
+          <li>4. Return here, tap <b className="text-ice">Connect pendant</b>, choose a timer, and press <b className="text-ice">Start recording</b>.</li>
+          <li>5. Press <b className="text-ice">Stop &amp; save</b> (or the pendant stop button). Your audio appears above for playback and analysis.</li>
+          <li>6. Reconnect to normal internet, add your key in <b className="text-ice">Settings → AI Model</b>, and tap <b className="text-ice">Analyze recording</b>.</li>
+        </ol>
       </div>
     </div>
   );

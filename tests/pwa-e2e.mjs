@@ -102,11 +102,12 @@ try {
   const bg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
   assert.equal(bg, "rgb(5, 8, 7)");
 
-  // Pendant screen: connect-first flow, no IP and no Gemini branding anywhere
+  // Pendant screen: connect-first flow, tutorial card, no IP and no Gemini/Ollama branding
   assert.equal(await page.getByRole("button", { name: "Connect pendant" }).count(), 1, "Connect pendant button expected");
   const homeText = await page.evaluate(() => document.body.innerText);
+  assert.ok(homeText.includes("HOW TO CONNECT YOUR PENDANT") || homeText.includes("How to connect your pendant"), "In-app connection tutorial expected");
   assert.ok(!homeText.includes("192.168"), "IP must not be shown in the PWA");
-  assert.ok(!/gemini/i.test(homeText), "No Gemini branding on Pendant screen");
+  assert.ok(!/gemini|ollama/i.test(homeText), "No Gemini/Ollama branding on Pendant screen");
 
   // Verify Settings screen offline readiness & session-only API key (zero localStorage persistence)
   await page.getByRole("button", { name: "Settings" }).click();
