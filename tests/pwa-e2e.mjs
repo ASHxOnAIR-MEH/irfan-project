@@ -106,6 +106,8 @@ try {
   await page.getByRole("button", { name: "Settings" }).click();
   await page.waitForSelector('input[placeholder="AIza..."]');
   await page.fill('input[placeholder="AIza..."]', "SIMULATED_TEST_KEY_NOT_SAVED");
+  const verifyBtnCount = await page.locator('button:has-text("Verify Key with Gemini")').count();
+  assert.equal(verifyBtnCount, 1, "Verify Key button should be present");
   const swText = await page.locator("text=Offline ready").count();
   assert.ok(swText >= 1, "Service worker should report Offline ready");
   const lsCount = await page.evaluate(() => window.localStorage.length);

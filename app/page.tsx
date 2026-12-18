@@ -242,7 +242,7 @@ export default function HomePage() {
       {toast && (
         <div
           role="status"
-          className={`fixed left-1/2 top-4 z-50 w-[92%] max-w-sm -translate-x-1/2 rounded-2xl border px-4 py-3 text-xs font-semibold shadow-2xl ${
+          className={`fixed bottom-24 left-1/2 z-50 w-[92%] max-w-sm -translate-x-1/2 rounded-2xl border px-4 py-3 text-xs font-semibold shadow-2xl ${
             toast.kind === "ok"
               ? "border-emeraldAccent/50 bg-[#0c1d14] text-emeraldAccent"
               : "border-recRed/50 bg-[#260c0e] text-red-200"

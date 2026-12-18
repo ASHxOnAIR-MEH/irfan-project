@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import { Wifi, ExternalLink, Radio, ShieldAlert, FileAudio, Play, Square, Upload, RefreshCw, Copy, Check, KeyRound } from "lucide-react";
 import { PendantTelemetry, StoredRecording } from "@/types/ambient";
@@ -50,10 +50,14 @@ export function PendantScreen({
   onOpenRecordings,
   onOpenSettings,
 }: PendantScreenProps) {
-  const httpsRestricted = isMixedContentRestricted();
+  const [httpsRestricted, setHttpsRestricted] = useState(false);
   const isRecording = telemetry.state === "RECORDING" || telemetry.state === "RECONNECTING";
   const importRef = useRef<HTMLInputElement | null>(null);
   const [copiedPw, setCopiedPw] = useState(false);
+
+  useEffect(() => {
+    setHttpsRestricted(isMixedContentRestricted());
+  }, []);
 
   const rmsPercent = Math.min(100, Math.max(4, Math.round(((telemetry.rms || 0) / 5000) * 100)));
 
