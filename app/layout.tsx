@@ -1,15 +1,35 @@
-import type { Metadata, Viewport } from 'next';
-import './style.css';
+import type { Metadata, Viewport } from "next";
+import "./globals.css";
 
 export const metadata: Metadata = {
-  title: 'Ambient Memory Pendant',
-  description: 'Record with your pendant, keep WAVs on your phone, and turn conversations into notes.',
-  manifest: '/manifest.webmanifest',
-  appleWebApp: { capable: true, title: 'Ambient Memory' },
-  icons: { icon: '/icon-192.png', apple: '/icon-192.png' },
+  title: "AMBIENT — Memory Pendant",
+  description: "Wi-Fi Audio Streamer, Offline WAV Recorder & Gemini Intelligence Vault",
+  manifest: "/manifest.webmanifest",
+  appleWebApp: {
+    capable: true,
+    statusBarStyle: "black-translucent",
+    title: "AMBIENT",
+  },
+  icons: {
+    icon: [
+      { url: "/icon-192.png", sizes: "192x192", type: "image/png" },
+      { url: "/icon-512.png", sizes: "512x512", type: "image/png" },
+    ],
+    apple: [{ url: "/icon-192.png", sizes: "192x192", type: "image/png" }],
+  },
 };
-export const viewport: Viewport = { themeColor: '#080e0d' };
 
-export default function Layout({ children }: { children: React.ReactNode }) {
-  return <html lang="en"><body>{children}</body></html>;
+export const viewport: Viewport = {
+  themeColor: "#050807",
+  width: "device-width",
+  initialScale: 1,
+  maximumScale: 1,
+};
+
+export default function RootLayout({ children }: { children: React.ReactNode }) {
+  return (
+    <html lang="en" className="dark">
+      <body>{children}</body>
+    </html>
+  );
 }

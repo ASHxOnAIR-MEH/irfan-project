@@ -1,38 +1,80 @@
-import { readdir, readFile, writeFile } from 'node:fs/promises';
-import { createHash } from 'node:crypto';
-import { join } from 'node:path';
+import fs from "node:fs";
+import path from "node:path";
 
-async function filesAt(directory, prefix = '') {
-  const entries = await readdir(directory, { withFileTypes: true });
-  return (await Promise.all(entries.map(entry => {
-    const path = prefix + '/' + entry.name;
-    return entry.isDirectory() ? filesAt(join(directory, entry.name), path) : path;
-  }))).flat();
-}
-const files = (await filesAt('out')).filter(path => path.startsWith('/_next/static/') ||
-  /^\/(index\.html|manifest\.webmanifest|icon-(192|512)\.png)$/.test(path));
-const hash = createHash('sha256');
-for (const path of files.sort()) hash.update(await readFile(join('out', path.slice(1))));
-const version = 'ambient-next-' + hash.digest('hex').slice(0, 12);
-await writeFile('out/sw.js', `
-const cacheName = ${JSON.stringify(version)};
-const assets = ${JSON.stringify(files)};
-self.addEventListener('install', event => {
-  event.waitUntil(caches.open(cacheName).then(cache => cache.addAll(assets)).then(() => self.skipWaiting()));
-});
-self.addEventListener('activate', event => {
-  event.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(key =>
-    (key === 'ambient-pendant-v1' || key.startsWith('ambient-next-')) && key !== cacheName).map(key => caches.delete(key)))).then(() => self.clients.claim()));
-});
-self.addEventListener('fetch', event => {
-  const request = event.request;
-  const url = new URL(request.url);
-  if (request.method !== 'GET' || url.origin !== self.location.origin) return;
-  if (request.mode === 'navigate' && (url.pathname === '/' || url.pathname === '/index.html')) {
-    event.respondWith(fetch(request).catch(() => caches.open(cacheName).then(cache => cache.match('/index.html'))));
-  } else if (assets.includes(url.pathname)) {
-    event.respondWith(caches.open(cacheName).then(cache => cache.match(request)).then(hit => hit || fetch(request)));
+const outDir = path.resolve(process.cwd(), "out");
+
+function walk(dir) {
+  const results = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...walk(full));
+    } else {
+      const rel = "/" + path.relative(outDir, full).replace(/\\/g, "/");
+      if (rel !== "/sw.js" && !rel.endsWith(".map")) {
+        results.push(rel);
+      }
+    }
   }
+  return results;
+}
+
+if (!fs.existsSync(outDir)) {
+  throw new Error(`Expected static export folder at ${outDir}`);
+}
+
+const assets = Array.from(new Set(["/", ...walk(outDir)])).sort();
+const cacheName = `ambient-pendant-offline-v${Date.now()}`;
+
+const swSource = `const CACHE_NAME = ${JSON.stringify(cacheName)};
+const ASSETS = ${JSON.stringify(assets, null, 2)};
+
+self.addEventListener("install", (event) => {
+  event.waitUntil(
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(ASSETS)).then(() => self.skipWaiting())
+  );
 });
-`);
-console.log('Prepared offline cache with ' + files.length + ' assets.');
+
+self.addEventListener("activate", (event) => {
+  event.waitUntil(
+    caches.keys().then((keys) =>
+      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+    ).then(() => self.clients.claim())
+  );
+});
+
+self.addEventListener("fetch", (event) => {
+  const req = event.request;
+  if (req.method !== "GET") return;
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
+
+  if (req.mode === "navigate") {
+    event.respondWith(
+      caches.match("/index.html").then((cached) =>
+        cached || fetch(req).catch(() => caches.match("/"))
+      )
+    );
+    return;
+  }
+
+  event.respondWith(
+    caches.match(req, { ignoreSearch: true }).then((cached) => {
+      if (cached) return cached;
+      if (url.pathname === "/favicon.ico") {
+        return caches.match("/icon-192.png");
+      }
+      return fetch(req).then((res) => {
+        if (res && res.ok) {
+          const copy = res.clone();
+          caches.open(CACHE_NAME).then((c) => c.put(req, copy));
+        }
+        return res;
+      });
+    })
+  );
+});
+`;
+
+fs.writeFileSync(path.join(outDir, "sw.js"), swSource, "utf8");
+console.log(`Prepared offline service worker (sw.js) with ${assets.length} precached assets.`);

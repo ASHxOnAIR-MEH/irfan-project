@@ -1,13 +1,23 @@
-# Ambient Memory Pendant PWA
+# Ambient Memory Pendant — Wi-Fi Audio Streamer & PWA
 
-This Next.js App Router project exports a static site. Run `npm ci` and `npm run build` to rebuild. Upload the entire `out` directory to the root of an HTTPS static site. Open it online once and wait for Offline ready before testing offline. The deployed app needs no Node server, laptop, tunnel, or backend.
+Complete wearable voice-capture prototype pairing **Seeed Studio XIAO ESP32-S3 + INMP441 I2S microphone** (`firmware/`) with an installable **Doomsday Next.js Static PWA** (`app/`, `components/`, `services/`, `public/`) deployed at the repository root for Vercel (`outputDirectory: "out"`).
 
-In Vercel, import this repository at its root. Use the Other framework preset to publish the static export. The build command and `out` directory are defined in `vercel.json`.
+## Repository Layout
 
-For hardware setup, see the [pendant firmware project](https://github.com/ASHxOnAIR-MEH/PENDENT-FINAL-/tree/main/firmware). Join AmbientPendant-WiFi on the phone and stay connected if it reports no internet. Open Pendant Controls, start recording, use the physical stop switch, download the completed WAV, and import it into Recordings. The original stays on microSD. Clearing site data removes the phone copies.
+- **Repository Root (`app/`, `components/`, `services/`, `types/`, `public/`, `scripts/`, `vercel.json`)** — Next.js 15 + React 19 + TypeScript + Tailwind static PWA (`npm ci && npm run build` → `out/`).
+- **`firmware/`** — PlatformIO ESP32-S3 Wi-Fi SoftAP + Binary WebSocket PCM audio streamer (`xiao_esp32s3` + `mic_diagnostic`, no SD card module required).
+- **`docs/`** — [WIRING.md](docs/WIRING.md), [FLASHING.md](docs/FLASHING.md), [MOBILE_TESTING.md](docs/MOBILE_TESTING.md), and [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
+- **`tests/`** — Protocol/WAV verification and automated headless Chrome PWA E2E checks.
 
-The new UI retains libraries created by the Next.js PWA on the same origin. The retired Vite prototype uses a separate library. Export its WAVs before switching and import them into this PWA.
+## PWA Workflow & Vercel Deployment
 
-For Gemini, reconnect the phone to the internet and enter your personal key using Gemini settings. The key remains in memory for this page session and is accessible to the browser during use. Audio is sent to Google only after confirmation. The default model can be changed in settings. The 12 MiB WAV limit applies only to Gemini analysis. Successful reports remain on the device and can be viewed offline.
+1. Import this repository at its root in Vercel using preset **Other** (`vercel.json` runs `npm run build` and publishes `out/`).
+2. Open the deployed HTTPS URL on Android Chrome or iPhone Safari (**Share → Add to Home Screen**) once online until **Offline ready** appears.
+3. Turn **Mobile Data OFF** briefly, join **`AmbientPendant-WiFi`** (default password **`pendant123`**), stay connected if your phone reports no internet, and open **`http://192.168.4.1/`** to record (or connect directly in the PWA when hosted over HTTP/localhost).
+4. Download the WAV (`320,044 B` for `10s`, `3,840,044 B` for `2m`, `7,680,044 B` for `4m`, `19,200,044 B` for `10m`) and tap **Import WAV** inside the PWA. Existing pilot IndexedDB recordings from `ambient-memory` are preserved automatically.
+5. Switch back to normal Wi-Fi or mobile data, open **Settings**, enter your personal Google Gemini API key (verify live with **Verify Key with Gemini**; stays in React RAM by default unless you explicitly enable *Remember Key on This Device*), then open **Recordings** → **Analyze with Gemini**. Supports Malayalam, English, and Manglish (`gemini-2.5-flash-lite` default, optional full transcript off by default, Gemini Files API upload for large WAVs).
 
-The default uses Gemini 3.5 Flash-Lite with minimal thinking and a concise report, notes, and tasks. Enable the full transcript only when needed. Gemini receives the complete selected WAV in either mode.
+## Security Notes
+
+- Never commit API keys or `.env` secrets to Git.
+- Change prototype SoftAP defaults (`PENDANT_WIFI_SSID` / `PENDANT_WIFI_PASS`) in `firmware/include/config.h` before client handover.

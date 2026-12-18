@@ -1,195 +1,395 @@
-'use client';
+"use client";
 
-import { useEffect, useRef, useState } from 'react';
-import { ArrowDownToLine, ArrowRight, AudioLines, CircleHelp, FolderOpen, Radio, Settings2, Sparkles, Trash2, Upload, Wifi } from 'lucide-react';
-import { analyze, DEFAULT_GEMINI_MODEL, deleteRecording, listRecordings, readWav, saveRecording, type Recording } from './memory';
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { Radio, Disc, BrainCircuit, Settings as SettingsIcon } from "lucide-react";
+import { LanguagePreference, PendantTelemetry, StoredRecording, TabKey } from "@/types/ambient";
+import { clearAllRecordings, deleteRecording, listRecordings, saveRecording } from "@/services/db";
+import { inspectWavBlob } from "@/services/wav";
+import { analyzeRecordingWithGemini, DEFAULT_GEMINI_MODEL, validateGeminiKey } from "@/services/gemini";
+import { connectDirectPendant, DirectSessionHandle, probeDirectStatus } from "@/services/pendantClient";
+import { PendantScreen } from "@/components/PendantScreen";
+import { RecordingsScreen } from "@/components/RecordingsScreen";
+import { IntelligenceScreen } from "@/components/IntelligenceScreen";
+import { SettingsScreen } from "@/components/SettingsScreen";
 
-export default function Home() {
-  const [tab, setTab] = useState<'pendant' | 'recordings'>('pendant');
-  const [guide, setGuide] = useState(false);
-  const [rows, setRows] = useState<Recording[]>([]);
-  const [selected, setSelected] = useState<string>();
-  const [url, setUrl] = useState('');
-  const [waveform, setWaveform] = useState<{ audio: Blob; peaks: number[] }>();
-  const [notice, setNotice] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [offlineReady, setOfflineReady] = useState(false);
-  const [model, setModel] = useState(DEFAULT_GEMINI_MODEL);
+export default function HomePage() {
+  const [tab, setTab] = useState<TabKey>("pendant");
+  const [recordings, setRecordings] = useState<StoredRecording[]>([]);
+  const [activeRecId, setActiveRecId] = useState<string | null>(null);
+
+  const [apiKey, setApiKey] = useState("");
+  const [rememberKey, setRememberKey] = useState(false);
+  const [geminiModel, setGeminiModel] = useState(DEFAULT_GEMINI_MODEL);
+  const [languagePref, setLanguagePref] = useState<LanguagePreference>("auto");
   const [includeTranscript, setIncludeTranscript] = useState(false);
-  const [reportView, setReportView] = useState<'Report' | 'Notes' | 'Tasks'>('Report');
-  const [keyReady, setKeyReady] = useState(false);
-  const apiKey = useRef('');
-  const input = useRef<HTMLInputElement>(null);
-  const settings = useRef<HTMLDialogElement>(null);
-  const recording = rows.find(row => row.id === selected);
-  const selectedAudio = recording?.audio;
+  const [durationSec, setDurationSec] = useState(0);
 
-  useEffect(() => {
-    listRecordings().then(files => setRows(files.sort((a, b) => b.added - a.added)))
-      .catch(() => setNotice('Local recording storage could not be opened.'));
-    if ('serviceWorker' in navigator && window.isSecureContext) {
-      navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready)
-        .then(() => setOfflineReady(true)).catch(() => {});
-    }
+  const [telemetry, setTelemetry] = useState<PendantTelemetry>({ reachable: false, transport: "unavailable" });
+  const [directConnected, setDirectConnected] = useState(false);
+  const [directAudioStats, setDirectAudioStats] = useState<{ bytes: number; packets: number; missing: number } | null>(null);
+  const directHandleRef = useRef<DirectSessionHandle | null>(null);
+
+  const [analyzingId, setAnalyzingId] = useState<string | null>(null);
+  const [pendingAnalyzeRec, setPendingAnalyzeRec] = useState<StoredRecording | null>(null);
+  const [toast, setToast] = useState<{ kind: "ok" | "err"; msg: string } | null>(null);
+  const [swStatus, setSwStatus] = useState("Checking...");
+  const [online, setOnline] = useState(true);
+
+  const showToast = useCallback((kind: "ok" | "err", msg: string) => {
+    setToast({ kind, msg });
+    setTimeout(() => setToast((cur) => (cur?.msg === msg ? null : cur)), 4200);
   }, []);
 
-  useEffect(() => {
-    if (!selectedAudio) return;
-    const source = URL.createObjectURL(selectedAudio);
-    setUrl(source);
-    return () => URL.revokeObjectURL(source);
-  }, [selectedAudio]);
-
-  useEffect(() => {
-    if (!selectedAudio || selectedAudio.size > 12 * 1024 * 1024 || !window.AudioContext) return;
-    let active = true;
-    const context = new AudioContext();
-    selectedAudio.arrayBuffer().then(data => context.decodeAudioData(data)).then(decoded => {
-      if (!active) return;
-      const samples = decoded.getChannelData(0);
-      const peaks = Array.from({length: 72}, (_, index) => {
-        const start = Math.floor(index * samples.length / 72);
-        const end = Math.floor((index + 1) * samples.length / 72);
-        let peak = 0;
-        for (let i = start; i < end; i++) peak = Math.max(peak, Math.abs(samples[i]));
-        return peak;
-      });
-      setWaveform({ audio: selectedAudio, peaks });
-    }).catch(() => {}).finally(() => { void context.close().catch(() => {}); });
-    return () => { active = false; };
-  }, [selectedAudio]);
-
-  async function importFile(file?: File) {
-    if (!file) return;
-    setTab('recordings');
-    setNotice('');
+  const refreshLibrary = useCallback(async (selectId?: string) => {
     try {
-      const row = await readWav(file);
-      await saveRecording(row);
-      setRows(files => [row, ...files]);
-      setSelected(row.id);
-      setNotice('Recording saved on this device.');
-    } catch (error) {
-      setNotice(error instanceof Error ? error.message : 'Could not save this recording.');
+      const items = await listRecordings();
+      setRecordings(items);
+      if (selectId) setActiveRecId(selectId);
+      else if (items.length && !activeRecId) setActiveRecId(items[0].id);
+    } catch (e) {
+      showToast("err", (e as Error)?.message || "Failed reading IndexedDB.");
     }
-  }
+  }, [activeRecId, showToast]);
 
-  async function runAnalysis() {
-    if (!recording || busy) return;
-    if (!apiKey.current) { settings.current?.showModal(); return; }
-    if (!window.confirm('Send this WAV to Google Gemini for analysis?')) return;
-    setBusy(true);
-    setNotice('Sending audio to Gemini…');
+  useEffect(() => {
+    refreshLibrary();
     try {
-      const analysis = await analyze(recording.audio, apiKey.current, model, includeTranscript);
-      const updated = { ...recording, analysis };
-      await saveRecording(updated);
-      setRows(files => files.map(row => row.id === updated.id ? updated : row));
-      setSelected(updated.id);
-      setNotice('Gemini report saved on this device.');
-    } catch (error) {
-      const message = error instanceof SyntaxError ? 'Gemini returned an unreadable report.'
-        : error instanceof TypeError || (error instanceof Error && error.name === 'TimeoutError')
-          ? 'Could not reach Gemini. Switch from the pendant hotspot to an internet connection and retry.'
-          : error instanceof Error ? error.message : 'Analysis failed. Try again.';
-      setNotice(message);
-    } finally { setBusy(false); }
-  }
+      const remembered = window.localStorage?.getItem("ambient_gemini_key_device");
+      if (remembered) {
+        setApiKey(remembered);
+        setRememberKey(true);
+      }
+      const savedModel = window.localStorage?.getItem("ambient_gemini_model");
+      if (savedModel) setGeminiModel(savedModel);
+    } catch {
+      // Storage blocked
+    }
+    setOnline(typeof navigator !== "undefined" ? navigator.onLine : true);
+    const onOnline = () => setOnline(true);
+    const onOffline = () => setOnline(false);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
 
-  async function remove() {
-    if (!recording || busy || !window.confirm('Remove this recording from this device?')) return;
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker
+        .register("/sw.js")
+        .then(() => setSwStatus("Offline ready"))
+        .catch(() => setSwStatus("SW blocked"));
+    } else {
+      setSwStatus("Unsupported");
+    }
+
+    probeDirectStatus().then((t) => setTelemetry(t));
+
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+      directHandleRef.current?.close();
+    };
+  }, []);
+
+  const handleImportFiles = async (files: FileList) => {
+    let importedCount = 0;
+    let lastId: string | undefined;
+    for (const file of Array.from(files)) {
+      const meta = await inspectWavBlob(file);
+      if (!meta.valid) {
+        showToast("err", `${file.name}: ${meta.reason}`);
+        continue;
+      }
+      const id = `wav-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const title = file.name.replace(/\.wav$/i, "") || "Pendant Recording";
+      await saveRecording({
+        id,
+        title,
+        createdAt: file.lastModified || Date.now(),
+        durationSec: meta.durationSec,
+        sizeBytes: file.size,
+        sampleRate: meta.sampleRate,
+        channels: meta.channels,
+        bitsPerSample: meta.bitsPerSample,
+        source: "imported",
+        verifiedSize: meta.verifiedSize,
+        wavBlob: file,
+        waveformPeaks: meta.waveformPeaks,
+      });
+      importedCount++;
+      lastId = id;
+    }
+    if (importedCount > 0) {
+      await refreshLibrary(lastId);
+      setTab("recordings");
+      showToast("ok", `Saved ${importedCount} WAV file(s) locally in IndexedDB.`);
+    }
+  };
+
+  const handleRenameRecording = async (id: string, title: string) => {
+    const rec = recordings.find((r) => r.id === id);
+    if (!rec) return;
+    await saveRecording({ ...rec, title });
+    await refreshLibrary(id);
+    showToast("ok", "Recording renamed.");
+  };
+
+  const handleDeleteRecording = async (id: string) => {
+    await deleteRecording(id);
+    const items = await listRecordings();
+    setRecordings(items);
+    if (activeRecId === id) setActiveRecId(items[0]?.id || null);
+    showToast("ok", "Recording removed from IndexedDB.");
+  };
+
+  const requestAnalysis = async (rec: StoredRecording, forceRetry = false) => {
+    if (rec.report && !forceRetry) {
+      setActiveRecId(rec.id);
+      setTab("intelligence");
+      return;
+    }
+    if (!apiKey.trim()) {
+      showToast("err", "Enter your session Gemini API key in Settings first.");
+      setTab("settings");
+      return;
+    }
+    setPendingAnalyzeRec(rec);
+  };
+
+  const runConfirmedAnalysis = async (rec: StoredRecording) => {
+    setPendingAnalyzeRec(null);
+    setAnalyzingId(rec.id);
     try {
-      await deleteRecording(recording.id);
-      setRows(files => files.filter(row => row.id !== recording.id));
-      setSelected(undefined);
-      setUrl('');
-      setNotice('Recording removed from this device.');
-    } catch { setNotice('Could not remove this recording.'); }
-  }
+      const report = await analyzeRecordingWithGemini({
+        apiKey,
+        model: geminiModel,
+        wavBlob: rec.wavBlob,
+        title: rec.title,
+        includeTranscript,
+        languagePref,
+      });
+      await saveRecording({ ...rec, report });
+      await refreshLibrary(rec.id);
+      setTab("intelligence");
+      showToast("ok", "Gemini intelligence report saved offline.");
+    } catch (e) {
+      showToast("err", (e as Error)?.message || "Gemini analysis failed. WAV playback remains intact.");
+    } finally {
+      setAnalyzingId(null);
+    }
+  };
 
-  return <div className="shell">
-    <header className="top">
-      <button className="brand" onClick={() => setTab('pendant')}><span className="brand-icon"><AudioLines size={19} /></span>Ambient Memory</button>
-      <nav aria-label="Main navigation">
-        <button aria-current={tab === 'pendant' ? 'page' : undefined} onClick={() => setTab('pendant')}><Radio size={17} />Pendant</button>
-        <button aria-current={tab === 'recordings' ? 'page' : undefined} onClick={() => setTab('recordings')}><FolderOpen size={17} />Recordings</button>
-      </nav>
-      <button className="icon-button" aria-label="Gemini settings" onClick={() => settings.current?.showModal()}><Settings2 size={21} /></button>
-    </header>
-    <main>
-      {tab === 'pendant' ? <>
-        <section className="hero">
-          <div className="hero-copy">
-            <p className="eyebrow"><span></span> Voice recorder companion</p>
-            <h1>Ambient Memory<br />Pendant</h1>
-            <p>Record with your pendant, listen on your phone, and turn a conversation into notes and tasks.</p>
-            <div className="actions">
-              <button className="primary" aria-expanded={guide} aria-controls="wifi-guide" onClick={() => setGuide(!guide)}><Wifi size={19} />Connect pendant<ArrowRight size={17} /></button>
-              <a className="secondary" href="http://192.168.4.1/" target="_blank" rel="noopener noreferrer">Open pendant controls</a>
-              <button className="secondary" onClick={() => input.current?.click()}><Upload size={17} />Import WAV</button>
-            </div>
-          </div>
-          <div className="portrait" role="img" aria-label="Gunmetal oval pendant with a flower-shaped microphone grille"><div className="cord"></div><div className="charm"><span className="bail"></span><span className="inlay"><span className="grille">{Array.from({length: 7}, (_, index) => <i key={index} style={{transform: `rotate(${index * 360 / 7}deg) translateY(-22px)`}} />)}</span></span></div></div>
-        </section>
-        {guide && <section className="panel guide" id="wifi-guide">
-          <h2>Connect over Wi-Fi</h2>
-          <ol>
-            <li>Power on the pendant and join <strong>AmbientPendant-WiFi</strong> with password <strong>pendant123</strong>. Stay connected if your phone says there’s no internet.</li>
-            <li>Open the pendant controls and tap Start. Check that the LED lights up, then press the physical stop switch. Wait for the LED to turn off and the WAV to appear on the microSD recording list.</li>
-            <li>Download the WAV, return here, and choose <strong>Import WAV</strong>. Reconnect to the internet before using Gemini.</li>
-          </ol>
-          <a className="primary" href="http://192.168.4.1/" target="_blank" rel="noopener noreferrer">Open pendant controls<ArrowRight size={17} /></a>
-        </section>}
-        <div className="foot"><CircleHelp size={17} /><span>Install from your browser menu on Android, or choose Share → Add to Home Screen in Safari on iPhone.</span>{offlineReady && <span className="ready">Offline ready</span>}</div>
-      </> : <section className="library">
-        <div className="heading"><div><p className="eyebrow">On this device</p><h1>Recordings</h1></div><button className="primary" onClick={() => input.current?.click()}><Upload size={17} />Import WAV</button></div>
-        <p className="notice" role="status">{notice}</p>
-        <div className="library-grid">
-          <div className="panel list">
-            <h2>Saved recordings</h2>
-            {rows.length ? rows.map(row => <button className={'row ' + (selected === row.id ? 'active' : '')} key={row.id} onClick={() => { setSelected(row.id); setNotice(''); }}><AudioLines size={19} /><span><strong>{row.title}</strong><small>{new Date(row.added).toLocaleDateString()} · {row.analysis ? 'Analyzed' : 'Saved WAV'}</small></span></button>) : <p>Download a WAV from the pendant and import it here.</p>}
-          </div>
-          {recording && <article className="panel detail">
-            <h2>{recording.title}</h2>
-            {waveform && waveform.audio === selectedAudio && <div className="waveform" aria-hidden="true">
-              {waveform.peaks.map((peak, index) => <i key={index} style={{height: `${Math.max(4, Math.sqrt(peak) * 100)}%`}} />)}
-            </div>}
-            {url && <audio key={url} controls src={url} aria-label="Recording playback" />}
-            <div className="actions">
-              <button className="primary" disabled={busy} onClick={runAnalysis}><Sparkles size={17} />{busy ? 'Analyzing…' : 'Analyze with Gemini'}</button>
-              {url && <a className="secondary" href={url} download={recording.title}><ArrowDownToLine size={17} />Download</a>}
-              <button className="icon-button" disabled={busy} onClick={remove} aria-label="Delete recording"><Trash2 size={18} /></button>
-            </div>
-            <label className="analysis-option"><input type="checkbox" checked={includeTranscript} disabled={busy} onChange={event => setIncludeTranscript(event.currentTarget.checked)} /> Include full transcript (uses more credits)</label>
-            {recording.analysis && <div className="report">
-              <div className="result-tabs" role="group" aria-label="Analysis view">
-                {(['Report', 'Notes', 'Tasks'] as const).map(view => <button key={view} type="button" aria-pressed={reportView === view} onClick={() => setReportView(view)}>{view}</button>)}
-              </div>
-              {reportView === 'Report' && <p>{recording.analysis.report}</p>}
-              {reportView === 'Notes' && (recording.analysis.notes.length ? <ul>{recording.analysis.notes.map((note, i) => <li key={i}>{note}</li>)}</ul> : <p>No notes identified.</p>)}
-              {reportView === 'Tasks' && (recording.analysis.tasks.length ? <ul>{recording.analysis.tasks.map((task, i) => <li key={i}>{task}</li>)}</ul> : <p>No tasks identified.</p>)}
-              {recording.analysis.transcript && <details><summary>Transcript</summary><p>{recording.analysis.transcript}</p></details>}
-            </div>}
-          </article>}
+  const handleConnectDirect = () => {
+    directHandleRef.current?.close();
+    const handle = connectDirectPendant({
+      onStatus: (t) => {
+        setDirectConnected(true);
+        setTelemetry(t);
+      },
+      onAudioStats: (bytes, packets, missing) => {
+        setDirectAudioStats({ bytes, packets, missing });
+      },
+      onCompleted: async (recId) => {
+        setDirectAudioStats(null);
+        await refreshLibrary(recId);
+        showToast("ok", "Direct stream recording verified & saved to IndexedDB.");
+        setTab("recordings");
+      },
+      onError: (msg) => {
+        setDirectConnected(false);
+        showToast("err", msg);
+      },
+    });
+    directHandleRef.current = handle;
+  };
+
+  const handleApiKeyChange = (val: string) => {
+    setApiKey(val);
+    try {
+      if (rememberKey && val.trim()) {
+        window.localStorage?.setItem("ambient_gemini_key_device", val);
+      } else {
+        window.localStorage?.removeItem("ambient_gemini_key_device");
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleToggleRememberKey = (enabled: boolean) => {
+    setRememberKey(enabled);
+    try {
+      if (enabled && apiKey.trim()) {
+        window.localStorage?.setItem("ambient_gemini_key_device", apiKey);
+      } else {
+        window.localStorage?.removeItem("ambient_gemini_key_device");
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleModelChange = (val: string) => {
+    setGeminiModel(val);
+    try {
+      window.localStorage?.setItem("ambient_gemini_model", val);
+    } catch {
+      // ignore
+    }
+  };
+
+  const totalAudioBytes = recordings.reduce((acc, r) => acc + r.sizeBytes, 0);
+
+  return (
+    <div className="mx-auto flex min-h-[100dvh] max-w-md flex-col pb-24 pt-4 px-4">
+      {toast && (
+        <div
+          role="status"
+          className={`fixed left-1/2 top-4 z-50 w-[92%] max-w-sm -translate-x-1/2 rounded-2xl border px-4 py-3 text-xs font-semibold shadow-2xl ${
+            toast.kind === "ok"
+              ? "border-emeraldAccent/50 bg-[#0c1d14] text-emeraldAccent"
+              : "border-recRed/50 bg-[#260c0e] text-red-200"
+          }`}
+        >
+          {toast.msg}
         </div>
-      </section>}
-    </main>
-    <input type="file" ref={input} hidden accept=".wav,audio/wav,audio/x-wav" onChange={event => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ''; void importFile(file); }} />
-    <dialog ref={settings} onClose={() => settings.current?.querySelector('form')?.reset()}>
-      <form onSubmit={event => {
-        event.preventDefault();
-        const data = new FormData(event.currentTarget);
-        const entered = String(data.get('key') ?? '').trim();
-        if (entered) { apiKey.current = entered; setKeyReady(true); }
-        setModel(String(data.get('model')).trim());
-        settings.current?.close();
-      }}>
-        <p className="eyebrow">Audio analysis</p><h2>Gemini settings</h2>
-        <p>Enter your personal API key. It stays in this page’s memory until you close or reload it. The browser can access it during use.</p>
-        <label>Gemini API key<input name="key" type="password" autoComplete="off" placeholder={keyReady ? 'Key set for this session' : 'Paste your key'} /></label>
-        <label>Model ID<input name="model" defaultValue={model} required spellCheck={false} /></label>
-        <div className="actions"><button className="primary" type="submit">Save for this session</button><button type="button" className="secondary" onClick={() => settings.current?.close()}>Cancel</button>{keyReady && <button type="button" className="secondary" onClick={() => { apiKey.current = ''; setKeyReady(false); settings.current?.close(); }}>Clear key</button>}</div>
-      </form>
-    </dialog>
-  </div>;
+      )}
+
+      <main className="flex-1">
+        {tab === "pendant" && (
+          <PendantScreen
+            telemetry={telemetry}
+            directConnected={directConnected}
+            directAudioStats={directAudioStats}
+            lastRecording={recordings[0] || null}
+            durationSec={durationSec}
+            keyReady={Boolean(apiKey.trim())}
+            onDurationChange={setDurationSec}
+            onConnectDirect={handleConnectDirect}
+            onDisconnectDirect={() => {
+              directHandleRef.current?.close();
+              directHandleRef.current = null;
+              setDirectConnected(false);
+            }}
+            onRefreshStatus={async () => {
+              const t = await probeDirectStatus();
+              setTelemetry(t);
+              showToast(t.reachable ? "ok" : "err", t.reachable ? "Pendant online at 192.168.4.1." : t.reason || "Pendant unreachable.");
+            }}
+            onStartDirectRecording={(sec) => directHandleRef.current?.start(sec)}
+            onStopDirectRecording={() => directHandleRef.current?.stop()}
+            onImportFiles={handleImportFiles}
+            onOpenRecordings={() => setTab("recordings")}
+            onOpenSettings={() => setTab("settings")}
+          />
+        )}
+
+        {tab === "recordings" && (
+          <RecordingsScreen
+            recordings={recordings}
+            activeRecordingId={activeRecId}
+            analyzingId={analyzingId}
+            includeTranscript={includeTranscript}
+            onToggleTranscript={setIncludeTranscript}
+            onSelectRecording={(id) => setActiveRecId(id)}
+            onImportFiles={handleImportFiles}
+            onRenameRecording={handleRenameRecording}
+            onDeleteRecording={handleDeleteRecording}
+            onAnalyzeRecording={(rec) => requestAnalysis(rec, false)}
+          />
+        )}
+
+        {tab === "intelligence" && (
+          <IntelligenceScreen
+            recordings={recordings}
+            activeRecordingId={activeRecId}
+            analyzingId={analyzingId}
+            onSelectRecording={(id) => setActiveRecId(id)}
+            onRetryAnalysis={(rec) => requestAnalysis(rec, true)}
+          />
+        )}
+
+        {tab === "settings" && (
+          <SettingsScreen
+            apiKey={apiKey}
+            rememberKey={rememberKey}
+            onToggleRememberKey={handleToggleRememberKey}
+            onApiKeyChange={handleApiKeyChange}
+            onVerifyKey={() => validateGeminiKey(apiKey, geminiModel)}
+            model={geminiModel}
+            onModelChange={handleModelChange}
+            languagePref={languagePref}
+            onLanguageChange={setLanguagePref}
+            includeTranscript={includeTranscript}
+            onToggleTranscript={setIncludeTranscript}
+            recordingCount={recordings.length}
+            totalAudioBytes={totalAudioBytes}
+            swStatus={swStatus}
+            online={online}
+            onClearAllData={async () => {
+              await clearAllRecordings();
+              setRecordings([]);
+              setActiveRecId(null);
+              showToast("ok", "Local IndexedDB vault cleared.");
+            }}
+          />
+        )}
+      </main>
+
+      {/* Explicit Consent Modal Before Sending Audio to Gemini */}
+      {pendingAnalyzeRec && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
+          <div className="w-full max-w-sm rounded-3xl border border-emeraldAccent/35 bg-surface p-5 shadow-2xl">
+            <h2 className="text-base font-bold text-ice">Send Audio to Gemini?</h2>
+            <p className="mt-2 text-xs leading-relaxed text-titanium">
+              You are about to upload <b className="text-ice">{pendingAnalyzeRec.title}</b> ({(pendingAnalyzeRec.sizeBytes / 1024).toFixed(1)} KB WAV) to Google Gemini (<code className="text-ice">{geminiModel}</code>). Full transcript: <b className="text-ice">{includeTranscript ? "ON" : "OFF"}</b>.
+            </p>
+            <div className="mt-4 flex gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingAnalyzeRec(null)}
+                className="flex-1 rounded-xl border border-titanium/25 py-2.5 text-xs font-semibold text-titanium"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => runConfirmedAnalysis(pendingAnalyzeRec)}
+                className="flex-1 rounded-xl bg-emeraldAccent py-2.5 text-xs font-bold text-obsidian"
+              >
+                Confirm &amp; Analyze
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Four-Item Bottom Navigation Bar */}
+      <nav
+        aria-label="Primary Navigation"
+        className="fixed bottom-3 left-1/2 z-40 flex w-[94%] max-w-md -translate-x-1/2 items-center justify-around rounded-2xl border border-emeraldAccent/20 bg-[#0b120e]/95 px-2 py-2 shadow-2xl backdrop-blur"
+      >
+        {(
+          [
+            { key: "pendant", label: "Pendant", Icon: Radio },
+            { key: "recordings", label: "Recordings", Icon: Disc },
+            { key: "intelligence", label: "Intelligence", Icon: BrainCircuit },
+            { key: "settings", label: "Settings", Icon: SettingsIcon },
+          ] as const
+        ).map(({ key, label, Icon }) => {
+          const active = tab === key;
+          return (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setTab(key)}
+              className={`flex min-w-[68px] flex-col items-center gap-1 rounded-xl px-2.5 py-1.5 text-[11px] font-semibold transition ${
+                active ? "bg-emeraldDark/80 text-emeraldAccent" : "text-titanium hover:text-ice"
+              }`}
+            >
+              <Icon className="h-4 w-4" />
+              <span>{label}</span>
+            </button>
+          );
+        })}
+      </nav>
+    </div>
+  );
 }

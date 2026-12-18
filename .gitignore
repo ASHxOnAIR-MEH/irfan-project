@@ -1,6 +1,19 @@
+# Dependencies & build artifacts
 node_modules/
+tests/node_modules/
 .next/
 out/
 next-env.d.ts
 *.tsbuildinfo
-.env*
+firmware/.pio/
+
+# Environment & credentials (never commit API keys)
+.env
+.env.*
+!.env.example
+
+# OS / editor / temporary logs
+.DS_Store
+Thumbs.db
+*.log
+tests/.tmp/
