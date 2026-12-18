@@ -226,7 +226,7 @@ export function RecordingsScreen({
           )}
 
           <label className="mt-3 flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-titanium/15 bg-obsidian/65 px-3 py-2 text-[11px] text-titanium">
-            <span>Include full transcript in Gemini analysis (uses more credits)</span>
+            <span>Include full transcript in analysis (uses more credits)</span>
             <input
               type="checkbox"
               checked={includeTranscript}
@@ -247,7 +247,7 @@ export function RecordingsScreen({
                 ? "Analyzing..."
                 : selected.report
                 ? "View / Refresh AI"
-                : "Analyze with Gemini"}
+                : "Analyze recording"}
             </button>
             <button
               type="button"
@@ -262,7 +262,7 @@ export function RecordingsScreen({
         <div className="rounded-3xl border border-dashed border-titanium/25 bg-surface p-8 text-center">
           <p className="text-sm font-semibold text-ice">No recordings saved offline yet</p>
           <p className="mt-1.5 text-xs leading-relaxed text-titanium">
-            Download a WAV file from <code className="text-ice">http://192.168.4.1/</code> over Pendant Wi-Fi, then tap <b>Import WAV</b> above.
+            Record with your pendant on the first tab, or tap <b>Import WAV</b> above.
           </p>
         </div>
       )}

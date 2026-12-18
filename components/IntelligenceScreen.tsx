@@ -66,7 +66,7 @@ export function IntelligenceScreen({
   return (
     <div className="space-y-4">
       <div className="px-1">
-        <p className="text-[11px] font-semibold tracking-[0.22em] text-emeraldAccent uppercase">Gemini Audio Synthesis</p>
+        <p className="text-[11px] font-semibold tracking-[0.22em] text-emeraldAccent uppercase">AI Audio Synthesis</p>
         <h1 className="text-xl font-bold text-ice">Intelligence</h1>
       </div>
 
@@ -99,7 +99,7 @@ export function IntelligenceScreen({
           <Sparkles className="mx-auto mb-3 h-8 w-8 text-emeraldAccent" />
           <h2 className="text-sm font-bold text-ice">No AI Report Cached for {selected.title}</h2>
           <p className="mt-1.5 text-xs leading-relaxed text-titanium">
-            Audio remains offline and playable without Gemini. Enter your session API key in Settings, reconnect to internet, and confirm analysis when ready.
+            Audio remains offline and playable without AI. Add your API key under Settings, then AI Model, reconnect to the internet, and confirm analysis when ready.
           </p>
           <button
             type="button"

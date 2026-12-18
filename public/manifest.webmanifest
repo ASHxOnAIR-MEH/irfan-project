@@ -1,7 +1,7 @@
 {
   "name": "Ambient Memory Pendant",
   "short_name": "Ambient",
-  "description": "Wi-Fi Audio Streamer, Offline WAV Recorder & Gemini Intelligence Vault",
+  "description": "Wi-Fi Audio Streamer, Offline WAV Recorder & AI Intelligence Vault",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

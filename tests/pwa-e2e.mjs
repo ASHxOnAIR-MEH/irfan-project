@@ -102,12 +102,22 @@ try {
   const bg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
   assert.equal(bg, "rgb(5, 8, 7)");
 
+  // Pendant screen: connect-first flow, no IP and no Gemini branding anywhere
+  assert.equal(await page.getByRole("button", { name: "Connect pendant" }).count(), 1, "Connect pendant button expected");
+  const homeText = await page.evaluate(() => document.body.innerText);
+  assert.ok(!homeText.includes("192.168"), "IP must not be shown in the PWA");
+  assert.ok(!/gemini/i.test(homeText), "No Gemini branding on Pendant screen");
+
   // Verify Settings screen offline readiness & session-only API key (zero localStorage persistence)
   await page.getByRole("button", { name: "Settings" }).click();
-  await page.waitForSelector('input[placeholder="AIza..."]');
-  await page.fill('input[placeholder="AIza..."]', "SIMULATED_TEST_KEY_NOT_SAVED");
-  const verifyBtnCount = await page.locator('button:has-text("Verify Key with Gemini")').count();
-  assert.equal(verifyBtnCount, 1, "Verify Key button should be present");
+  await page.getByRole("button", { name: /AI Model/ }).click();
+  await page.waitForSelector('input[placeholder="Paste API key"]');
+  await page.fill('input[placeholder="Paste API key"]', "SIMULATED_TEST_KEY_NOT_SAVED");
+  const verifyBtnCount = await page.locator('button:has-text("Verify key")').count();
+  assert.equal(verifyBtnCount, 1, "Verify key button should be present");
+  await page.getByRole("button", { name: "Done" }).click();
+  const settingsText = await page.evaluate(() => document.body.innerText);
+  assert.ok(!/gemini|ollama/i.test(settingsText), "No provider branding in Settings");
   const swText = await page.locator("text=Offline ready").count();
   assert.ok(swText >= 1, "Service worker should report Offline ready");
   const lsCount = await page.evaluate(() => window.localStorage.length);

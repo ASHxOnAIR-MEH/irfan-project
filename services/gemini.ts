@@ -17,7 +17,7 @@ export interface GeminiKeyCheckResult {
 export async function validateGeminiKey(apiKey: string, model: string): Promise<GeminiKeyCheckResult> {
   const key = apiKey.trim();
   if (!key) {
-    return { ok: false, message: "Paste your Google Gemini API key first." };
+    return { ok: false, message: "Paste your API key first." };
   }
   if (typeof navigator !== "undefined" && navigator.onLine === false) {
     return { ok: false, message: "Phone is offline. Reconnect to normal Wi-Fi or mobile data to verify your key." };
@@ -50,24 +50,24 @@ export async function validateGeminiKey(apiKey: string, model: string): Promise<
     }
 
     const msgMap: Record<number, string> = {
-      400: `Model "${cleanModel}" was rejected by Gemini. Try ${DEFAULT_GEMINI_MODEL}.`,
+      400: `Model "${cleanModel}" was rejected by the AI service. Try ${DEFAULT_GEMINI_MODEL}.`,
       401: "API key rejected (401). Check for missing or extra characters.",
       403: "API key permission denied (403). Enable Generative Language API or check key restrictions.",
       404: `Model "${cleanModel}" not found for your key. Choose ${DEFAULT_GEMINI_MODEL}.`,
-      429: "Key recognized, but Gemini rate limit or quota (429) was reached.",
+      429: "Key recognized, but AI service rate limit or quota (429) was reached.",
     };
     const errText = await res.text().catch(() => "");
     return {
       ok: false,
-      message: msgMap[res.status] || `Gemini returned HTTP ${res.status}: ${errText.slice(0, 140)}`,
+      message: msgMap[res.status] || `AI service returned HTTP ${res.status}: ${errText.slice(0, 140)}`,
     };
   } catch (e) {
     return {
       ok: false,
       message:
         e instanceof Error && e.name === "TimeoutError"
-          ? "Request timed out. Verify your internet connection (not AmbientPendant-WiFi)."
-          : "Network error reaching Google Gemini API. Connect to internet first.",
+          ? "Request timed out. Verify your internet connection (not the pendant Wi-Fi)."
+          : "Network error reaching the AI service. Connect to internet first.",
     };
   }
 }
@@ -133,12 +133,12 @@ async function uploadToGeminiFilesApi(apiKey: string, wavBlob: Blob, displayName
 
   if (!startRes.ok) {
     const errTxt = await startRes.text();
-    throw new Error(`Gemini Files API start failed (${startRes.status}): ${errTxt.slice(0, 220)}`);
+    throw new Error(`AI service Files API start failed (${startRes.status}): ${errTxt.slice(0, 220)}`);
   }
 
   const uploadUrl = startRes.headers.get("X-Goog-Upload-URL") || startRes.headers.get("x-goog-upload-url");
   if (!uploadUrl) {
-    throw new Error("Gemini Files API did not return X-Goog-Upload-URL.");
+    throw new Error("AI service Files API did not return X-Goog-Upload-URL.");
   }
 
   const putRes = await fetch(uploadUrl, {
@@ -153,13 +153,13 @@ async function uploadToGeminiFilesApi(apiKey: string, wavBlob: Blob, displayName
 
   if (!putRes.ok) {
     const errTxt = await putRes.text();
-    throw new Error(`Gemini Files API upload failed (${putRes.status}): ${errTxt.slice(0, 220)}`);
+    throw new Error(`AI service Files API upload failed (${putRes.status}): ${errTxt.slice(0, 220)}`);
   }
 
   const info = await putRes.json();
   const fileObj = info.file || info;
   if (!fileObj?.uri || !fileObj?.name) {
-    throw new Error("Gemini Files API response missing file URI/name.");
+    throw new Error("AI service Files API response missing file URI/name.");
   }
 
   // Poll briefly if file state is PROCESSING
@@ -173,7 +173,7 @@ async function uploadToGeminiFilesApi(apiKey: string, wavBlob: Blob, displayName
     if (stRes.ok) {
       const stData = await stRes.json();
       state = stData.state;
-      if (state === "FAILED") throw new Error("Gemini audio processing failed.");
+      if (state === "FAILED") throw new Error("AI service audio processing failed.");
     }
     attempts++;
   }
@@ -191,10 +191,10 @@ export async function analyzeRecordingWithGemini(params: {
 }): Promise<IntelligenceReport> {
   const apiKey = params.apiKey.trim();
   if (!apiKey) {
-    throw new Error("Enter your Gemini API key in Settings first.");
+    throw new Error("Enter your API key in Settings first.");
   }
   if (typeof navigator !== "undefined" && navigator.onLine === false) {
-    throw new Error("Reconnect to the internet (leave AmbientPendant-WiFi) before analyzing with Gemini.");
+    throw new Error("Reconnect to the internet (leave the pendant Wi-Fi) before analyzing.");
   }
   if (params.wavBlob.size < 44) {
     throw new Error("Recording file is empty or corrupted.");
@@ -205,7 +205,7 @@ export async function analyzeRecordingWithGemini(params: {
 
   const model = (params.model || DEFAULT_GEMINI_MODEL).trim();
   if (!/^[a-zA-Z0-9._-]+$/.test(model)) {
-    throw new Error("Enter a valid Gemini model ID in Settings.");
+    throw new Error("AI model unavailable.");
   }
   const prompt = buildPrompt(params.includeTranscript, params.languagePref);
   const mimeType = params.wavBlob.type || "audio/wav";
@@ -268,19 +268,19 @@ export async function analyzeRecordingWithGemini(params: {
 
     if (!res.ok) {
       const msgMap: Record<number, string> = {
-        400: "Gemini rejected the request or audio format. Check your model ID.",
-        401: "Invalid Gemini API key (401). Open Settings and verify your key.",
+        400: "AI service rejected the request or audio format. Check your model ID.",
+        401: "Invalid API key (401). Open Settings and verify your key.",
         403: "API key lacks Generative Language permissions (403).",
         404: `Model "${model}" unavailable (404). Try ${DEFAULT_GEMINI_MODEL}.`,
-        429: "Gemini quota or rate limit exceeded (429). Retry shortly.",
+        429: "AI service quota or rate limit exceeded (429). Retry shortly.",
       };
       const txt = await res.text().catch(() => "");
-      throw new Error(msgMap[res.status] || `Gemini request failed (${res.status}): ${txt.slice(0, 220)}`);
+      throw new Error(msgMap[res.status] || `AI service request failed (${res.status}): ${txt.slice(0, 220)}`);
     }
 
     const json = await res.json();
     if (json?.candidates?.[0]?.finishReason === "MAX_TOKENS") {
-      throw new Error("Gemini output reached token limit. Disable full transcript or test a shorter recording.");
+      throw new Error("AI service output reached token limit. Disable full transcript or test a shorter recording.");
     }
     const parts = json?.candidates?.[0]?.content?.parts as { thought?: boolean; text?: string }[] | undefined;
     const rawText = (parts || [])

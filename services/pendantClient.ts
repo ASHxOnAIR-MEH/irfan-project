@@ -80,13 +80,17 @@ export function connectDirectPendant(callbacks: {
   onAudioStats: (bytesReceived: number, packetsOk: number, missing: number) => void;
   onCompleted: (recordingId: string) => void;
   onError: (msg: string) => void;
+  onClosed?: () => void;
 }): DirectSessionHandle | null {
-  if (isMixedContentRestricted()) {
-    callbacks.onError("HTTPS origin restricts ws://192.168.4.1/ws. Open http://192.168.4.1/ directly and import the downloaded WAV.");
+  let ws: WebSocket;
+  try {
+    ws = new WebSocket(PENDANT_WS_URL);
+  } catch {
+    callbacks.onError(
+      "This browser blocks the secure app from linking to the pendant. Use the Android app version of AMBIENT, or import a recording."
+    );
     return null;
   }
-
-  const ws = new WebSocket(PENDANT_WS_URL);
   ws.binaryType = "arraybuffer";
   let pingTimer: ReturnType<typeof setInterval> | null = null;
   let activeSid = "";
@@ -243,11 +247,12 @@ export function connectDirectPendant(callbacks: {
   };
 
   ws.onerror = () => {
-    callbacks.onError("Unable to open WebSocket to ws://192.168.4.1/ws.");
+    callbacks.onError("Couldn't reach the pendant. Make sure it is switched on and your phone is joined to its Wi-Fi network.");
   };
 
   ws.onclose = () => {
     if (pingTimer) clearInterval(pingTimer);
+    callbacks.onClosed?.();
   };
 
   return {

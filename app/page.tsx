@@ -6,7 +6,7 @@ import { LanguagePreference, PendantTelemetry, StoredRecording, TabKey } from "@
 import { clearAllRecordings, deleteRecording, listRecordings, saveRecording } from "@/services/db";
 import { inspectWavBlob } from "@/services/wav";
 import { analyzeRecordingWithGemini, DEFAULT_GEMINI_MODEL, validateGeminiKey } from "@/services/gemini";
-import { connectDirectPendant, DirectSessionHandle, probeDirectStatus } from "@/services/pendantClient";
+import { connectDirectPendant, DirectSessionHandle } from "@/services/pendantClient";
 import { PendantScreen } from "@/components/PendantScreen";
 import { RecordingsScreen } from "@/components/RecordingsScreen";
 import { IntelligenceScreen } from "@/components/IntelligenceScreen";
@@ -26,6 +26,9 @@ export default function HomePage() {
 
   const [telemetry, setTelemetry] = useState<PendantTelemetry>({ reachable: false, transport: "unavailable" });
   const [directConnected, setDirectConnected] = useState(false);
+  const [connecting, setConnecting] = useState(false);
+  const [connectError, setConnectError] = useState("");
+  const [lastRecordedId, setLastRecordedId] = useState<string | null>(null);
   const [directAudioStats, setDirectAudioStats] = useState<{ bytes: number; packets: number; missing: number } | null>(null);
   const directHandleRef = useRef<DirectSessionHandle | null>(null);
 
@@ -78,8 +81,6 @@ export default function HomePage() {
     } else {
       setSwStatus("Unsupported");
     }
-
-    probeDirectStatus().then((t) => setTelemetry(t));
 
     return () => {
       window.removeEventListener("online", onOnline);
@@ -146,7 +147,7 @@ export default function HomePage() {
       return;
     }
     if (!apiKey.trim()) {
-      showToast("err", "Enter your session Gemini API key in Settings first.");
+      showToast("err", "Set up the AI Model in Settings first.");
       setTab("settings");
       return;
     }
@@ -168,9 +169,9 @@ export default function HomePage() {
       await saveRecording({ ...rec, report });
       await refreshLibrary(rec.id);
       setTab("intelligence");
-      showToast("ok", "Gemini intelligence report saved offline.");
+      showToast("ok", "Analysis saved.");
     } catch (e) {
-      showToast("err", (e as Error)?.message || "Gemini analysis failed. WAV playback remains intact.");
+      showToast("err", (e as Error)?.message || "Analysis failed. Your recording is still saved.");
     } finally {
       setAnalyzingId(null);
     }
@@ -178,8 +179,24 @@ export default function HomePage() {
 
   const handleConnectDirect = () => {
     directHandleRef.current?.close();
+    setConnectError("");
+    setConnecting(true);
+    let settled = false;
+    const timeout = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        setConnecting(false);
+        setConnectError("Couldn't reach the pendant. Make sure it is switched on and your phone is joined to its Wi-Fi network.");
+        directHandleRef.current?.close();
+        directHandleRef.current = null;
+      }
+    }, 8000);
     const handle = connectDirectPendant({
       onStatus: (t) => {
+        settled = true;
+        clearTimeout(timeout);
+        setConnecting(false);
+        setConnectError("");
         setDirectConnected(true);
         setTelemetry(t);
       },
@@ -188,15 +205,26 @@ export default function HomePage() {
       },
       onCompleted: async (recId) => {
         setDirectAudioStats(null);
+        setLastRecordedId(recId);
         await refreshLibrary(recId);
-        showToast("ok", "Direct stream recording verified & saved to IndexedDB.");
-        setTab("recordings");
+        showToast("ok", "Recording saved.");
       },
       onError: (msg) => {
+        settled = true;
+        clearTimeout(timeout);
+        setConnecting(false);
         setDirectConnected(false);
-        showToast("err", msg);
+        setConnectError(msg);
+      },
+      onClosed: () => {
+        setDirectConnected(false);
+        setConnecting(false);
       },
     });
+    if (!handle) {
+      clearTimeout(timeout);
+      setConnecting(false);
+    }
     directHandleRef.current = handle;
   };
 
@@ -256,28 +284,25 @@ export default function HomePage() {
         {tab === "pendant" && (
           <PendantScreen
             telemetry={telemetry}
-            directConnected={directConnected}
-            directAudioStats={directAudioStats}
-            lastRecording={recordings[0] || null}
+            connected={directConnected}
+            connecting={connecting}
+            connectError={connectError}
+            audioStats={directAudioStats}
+            lastRecording={recordings.find((r) => r.id === lastRecordedId) || recordings[0] || null}
+            analyzing={analyzingId !== null}
             durationSec={durationSec}
-            keyReady={Boolean(apiKey.trim())}
             onDurationChange={setDurationSec}
-            onConnectDirect={handleConnectDirect}
-            onDisconnectDirect={() => {
+            onConnect={handleConnectDirect}
+            onDisconnect={() => {
               directHandleRef.current?.close();
               directHandleRef.current = null;
               setDirectConnected(false);
             }}
-            onRefreshStatus={async () => {
-              const t = await probeDirectStatus();
-              setTelemetry(t);
-              showToast(t.reachable ? "ok" : "err", t.reachable ? "Pendant online at 192.168.4.1." : t.reason || "Pendant unreachable.");
-            }}
-            onStartDirectRecording={(sec) => directHandleRef.current?.start(sec)}
-            onStopDirectRecording={() => directHandleRef.current?.stop()}
+            onStart={(sec) => directHandleRef.current?.start(sec)}
+            onStop={() => directHandleRef.current?.stop()}
+            onAnalyze={(rec) => requestAnalysis(rec, false)}
             onImportFiles={handleImportFiles}
-            onOpenRecordings={() => setTab("recordings")}
-            onOpenSettings={() => setTab("settings")}
+            onOpenIntelligence={() => setTab("intelligence")}
           />
         )}
 
@@ -313,8 +338,6 @@ export default function HomePage() {
             onToggleRememberKey={handleToggleRememberKey}
             onApiKeyChange={handleApiKeyChange}
             onVerifyKey={() => validateGeminiKey(apiKey, geminiModel)}
-            model={geminiModel}
-            onModelChange={handleModelChange}
             languagePref={languagePref}
             onLanguageChange={setLanguagePref}
             includeTranscript={includeTranscript}
@@ -333,13 +356,13 @@ export default function HomePage() {
         )}
       </main>
 
-      {/* Explicit Consent Modal Before Sending Audio to Gemini */}
+      {/* Explicit Consent Modal Before Sending Audio for Analysis */}
       {pendingAnalyzeRec && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
           <div className="w-full max-w-sm rounded-3xl border border-emeraldAccent/35 bg-surface p-5 shadow-2xl">
-            <h2 className="text-base font-bold text-ice">Send Audio to Gemini?</h2>
+            <h2 className="text-base font-bold text-ice">Analyze this recording?</h2>
             <p className="mt-2 text-xs leading-relaxed text-titanium">
-              You are about to upload <b className="text-ice">{pendingAnalyzeRec.title}</b> ({(pendingAnalyzeRec.sizeBytes / 1024).toFixed(1)} KB WAV) to Google Gemini (<code className="text-ice">{geminiModel}</code>). Full transcript: <b className="text-ice">{includeTranscript ? "ON" : "OFF"}</b>.
+              You are about to upload <b className="text-ice">{pendingAnalyzeRec.title}</b> ({(pendingAnalyzeRec.sizeBytes / 1024).toFixed(1)} KB WAV) to the AI Model you set up in Settings. Full transcript: <b className="text-ice">{includeTranscript ? "ON" : "OFF"}</b>.
             </p>
             <div className="mt-4 flex gap-2">
               <button

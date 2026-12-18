@@ -3,7 +3,7 @@ import "./globals.css";
 
 export const metadata: Metadata = {
   title: "AMBIENT — Memory Pendant",
-  description: "Wi-Fi Audio Streamer, Offline WAV Recorder & Gemini Intelligence Vault",
+  description: "Wi-Fi Audio Streamer, Offline WAV Recorder & AI Intelligence Vault",
   manifest: "/manifest.webmanifest",
   appleWebApp: {
     capable: true,
