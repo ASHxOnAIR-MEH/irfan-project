@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Radio, Disc, BrainCircuit, Settings as SettingsIcon } from "lucide-react";
 import { LanguagePreference, PendantTelemetry, StoredRecording, TabKey } from "@/types/ambient";
 import { clearAllRecordings, deleteRecording, listRecordings, saveRecording } from "@/services/db";
@@ -34,25 +34,27 @@ export default function HomePage() {
 
   const [analyzingId, setAnalyzingId] = useState<string | null>(null);
   const [pendingAnalyzeRec, setPendingAnalyzeRec] = useState<StoredRecording | null>(null);
+  const analyzeAbortRef = useRef<AbortController | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [toast, setToast] = useState<{ kind: "ok" | "err"; msg: string } | null>(null);
   const [swStatus, setSwStatus] = useState("Checking...");
   const [online, setOnline] = useState(true);
 
   const showToast = useCallback((kind: "ok" | "err", msg: string) => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     setToast({ kind, msg });
-    setTimeout(() => setToast((cur) => (cur?.msg === msg ? null : cur)), 4200);
+    toastTimerRef.current = setTimeout(() => setToast(null), 4000);
   }, []);
 
   const refreshLibrary = useCallback(async (selectId?: string) => {
     try {
       const items = await listRecordings();
       setRecordings(items);
-      if (selectId) setActiveRecId(selectId);
-      else if (items.length && !activeRecId) setActiveRecId(items[0].id);
+      setActiveRecId((cur) => selectId || cur || items[0]?.id || null);
     } catch (e) {
       showToast("err", (e as Error)?.message || "Failed reading IndexedDB.");
     }
-  }, [activeRecId, showToast]);
+  }, [showToast]);
 
   useEffect(() => {
     refreshLibrary();
@@ -85,11 +87,13 @@ export default function HomePage() {
     return () => {
       window.removeEventListener("online", onOnline);
       window.removeEventListener("offline", onOffline);
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      analyzeAbortRef.current?.abort();
       directHandleRef.current?.close();
     };
   }, []);
 
-  const handleImportFiles = async (files: FileList) => {
+  const handleImportFiles = useCallback(async (files: FileList) => {
     let importedCount = 0;
     let lastId: string | undefined;
     for (const file of Array.from(files)) {
@@ -122,25 +126,35 @@ export default function HomePage() {
       setTab("recordings");
       showToast("ok", `Saved ${importedCount} WAV file(s) locally in IndexedDB.`);
     }
-  };
+  }, [refreshLibrary, showToast]);
 
-  const handleRenameRecording = async (id: string, title: string) => {
+  const handleRenameRecording = useCallback(async (id: string, title: string) => {
     const rec = recordings.find((r) => r.id === id);
     if (!rec) return;
     await saveRecording({ ...rec, title });
     await refreshLibrary(id);
     showToast("ok", "Recording renamed.");
-  };
+  }, [recordings, refreshLibrary, showToast]);
 
-  const handleDeleteRecording = async (id: string) => {
+  const handleDeleteRecording = useCallback(async (id: string) => {
     await deleteRecording(id);
     const items = await listRecordings();
     setRecordings(items);
-    if (activeRecId === id) setActiveRecId(items[0]?.id || null);
+    setActiveRecId((cur) => (cur === id ? items[0]?.id || null : cur));
     showToast("ok", "Recording removed from IndexedDB.");
-  };
+  }, [showToast]);
 
-  const requestAnalysis = async (rec: StoredRecording, forceRetry = false) => {
+  const cancelAnalysis = useCallback(() => {
+    if (analyzeAbortRef.current) {
+      analyzeAbortRef.current.abort();
+      analyzeAbortRef.current = null;
+    }
+    setAnalyzingId(null);
+    showToast("ok", "Analysis cancelled.");
+  }, [showToast]);
+
+  const requestAnalysis = useCallback((rec: StoredRecording, forceRetry = false) => {
+    if (analyzingId) return;
     if (rec.report && !forceRetry) {
       setActiveRecId(rec.id);
       setTab("intelligence");
@@ -152,11 +166,14 @@ export default function HomePage() {
       return;
     }
     setPendingAnalyzeRec(rec);
-  };
+  }, [analyzingId, apiKey, showToast]);
 
-  const runConfirmedAnalysis = async (rec: StoredRecording) => {
+  const runConfirmedAnalysis = useCallback(async (rec: StoredRecording) => {
+    if (analyzeAbortRef.current) return;
     setPendingAnalyzeRec(null);
     setAnalyzingId(rec.id);
+    const ctrl = new AbortController();
+    analyzeAbortRef.current = ctrl;
     try {
       const report = await analyzeRecordingWithGemini({
         apiKey,
@@ -165,19 +182,23 @@ export default function HomePage() {
         title: rec.title,
         includeTranscript,
         languagePref,
+        signal: ctrl.signal,
       });
       await saveRecording({ ...rec, report });
       await refreshLibrary(rec.id);
       setTab("intelligence");
       showToast("ok", "Analysis saved.");
     } catch (e) {
-      showToast("err", (e as Error)?.message || "Analysis failed. Your recording is still saved.");
+      if ((e as Error)?.name !== "AbortError") {
+        showToast("err", (e as Error)?.message || "Analysis failed. Your recording is still saved.");
+      }
     } finally {
+      if (analyzeAbortRef.current === ctrl) analyzeAbortRef.current = null;
       setAnalyzingId(null);
     }
-  };
+  }, [apiKey, geminiModel, includeTranscript, languagePref, refreshLibrary, showToast]);
 
-  const handleConnectDirect = () => {
+  const handleConnectDirect = useCallback(() => {
     directHandleRef.current?.close();
     setConnectError("");
     setConnecting(true);
@@ -198,10 +219,31 @@ export default function HomePage() {
         setConnecting(false);
         setConnectError("");
         setDirectConnected(true);
-        setTelemetry(t);
+        // Quantize elapsed seconds & RMS steps so idle/recording telemetry avoids redundant renders
+        const nextElapsedSec = Math.floor((t.elapsedMs || 0) / 1000) * 1000;
+        const nextRmsQ = Math.round((t.rms || 0) / 100) * 100;
+        setTelemetry((prev) => {
+          const prevElapsedSec = Math.floor((prev.elapsedMs || 0) / 1000) * 1000;
+          const prevRmsQ = Math.round((prev.rms || 0) / 100) * 100;
+          if (
+            prev.state === t.state &&
+            prev.micOk === t.micOk &&
+            prev.bufferSeconds === t.bufferSeconds &&
+            prev.warningNearLimit === t.warningNearLimit &&
+            prevElapsedSec === nextElapsedSec &&
+            prevRmsQ === nextRmsQ
+          ) {
+            return prev;
+          }
+          return t;
+        });
       },
       onAudioStats: (bytes, packets, missing) => {
-        setDirectAudioStats({ bytes, packets, missing });
+        setDirectAudioStats((prev) =>
+          prev && prev.bytes === bytes && prev.packets === packets && prev.missing === missing
+            ? prev
+            : { bytes, packets, missing }
+        );
       },
       onCompleted: async (recId) => {
         setDirectAudioStats(null);
@@ -226,7 +268,7 @@ export default function HomePage() {
       setConnecting(false);
     }
     directHandleRef.current = handle;
-  };
+  }, [refreshLibrary, showToast]);
 
   const handleApiKeyChange = (val: string) => {
     setApiKey(val);
@@ -263,7 +305,54 @@ export default function HomePage() {
     }
   };
 
-  const totalAudioBytes = recordings.reduce((acc, r) => acc + r.sizeBytes, 0);
+  const handleVerifyKey = useCallback(
+    () => validateGeminiKey(apiKey, geminiModel),
+    [apiKey, geminiModel]
+  );
+
+  const handleClearAllData = useCallback(async () => {
+    await clearAllRecordings();
+    setRecordings([]);
+    setActiveRecId(null);
+    showToast("ok", "Local IndexedDB vault cleared.");
+  }, [showToast]);
+
+  const handleDisconnectDirect = useCallback(() => {
+    directHandleRef.current?.close();
+    directHandleRef.current = null;
+    setDirectConnected(false);
+    setDirectAudioStats(null);
+  }, []);
+
+  const handleStartDirect = useCallback((sec: number) => {
+    directHandleRef.current?.start(sec);
+  }, []);
+
+  const handleStopDirect = useCallback(() => {
+    directHandleRef.current?.stop();
+  }, []);
+
+  const handleOpenIntelligence = useCallback(() => setTab("intelligence"), []);
+  const handleSelectRec = useCallback((id: string) => setActiveRecId(id), []);
+  const handleAnalyzePendant = useCallback((rec: StoredRecording) => {
+    void requestAnalysis(rec, false);
+  }, [requestAnalysis]);
+  const handleAnalyzeRecordings = useCallback(async (rec: StoredRecording) => {
+    requestAnalysis(rec, false);
+  }, [requestAnalysis]);
+  const handleRetryIntelligence = useCallback(async (rec: StoredRecording) => {
+    requestAnalysis(rec, true);
+  }, [requestAnalysis]);
+
+  const lastRecording = useMemo(
+    () => recordings.find((r) => r.id === lastRecordedId) || recordings[0] || null,
+    [recordings, lastRecordedId]
+  );
+
+  const totalAudioBytes = useMemo(
+    () => recordings.reduce((acc, r) => acc + r.sizeBytes, 0),
+    [recordings]
+  );
 
   return (
     <div className="mx-auto flex min-h-[100dvh] max-w-md flex-col pb-24 pt-4 px-4">
@@ -288,21 +377,18 @@ export default function HomePage() {
             connecting={connecting}
             connectError={connectError}
             audioStats={directAudioStats}
-            lastRecording={recordings.find((r) => r.id === lastRecordedId) || recordings[0] || null}
+            lastRecording={lastRecording}
             analyzing={analyzingId !== null}
             durationSec={durationSec}
             onDurationChange={setDurationSec}
             onConnect={handleConnectDirect}
-            onDisconnect={() => {
-              directHandleRef.current?.close();
-              directHandleRef.current = null;
-              setDirectConnected(false);
-            }}
-            onStart={(sec) => directHandleRef.current?.start(sec)}
-            onStop={() => directHandleRef.current?.stop()}
-            onAnalyze={(rec) => requestAnalysis(rec, false)}
+            onDisconnect={handleDisconnectDirect}
+            onStart={handleStartDirect}
+            onStop={handleStopDirect}
+            onAnalyze={handleAnalyzePendant}
+            onCancelAnalysis={cancelAnalysis}
             onImportFiles={handleImportFiles}
-            onOpenIntelligence={() => setTab("intelligence")}
+            onOpenIntelligence={handleOpenIntelligence}
           />
         )}
 
@@ -313,11 +399,12 @@ export default function HomePage() {
             analyzingId={analyzingId}
             includeTranscript={includeTranscript}
             onToggleTranscript={setIncludeTranscript}
-            onSelectRecording={(id) => setActiveRecId(id)}
+            onSelectRecording={handleSelectRec}
             onImportFiles={handleImportFiles}
             onRenameRecording={handleRenameRecording}
             onDeleteRecording={handleDeleteRecording}
-            onAnalyzeRecording={(rec) => requestAnalysis(rec, false)}
+            onAnalyzeRecording={handleAnalyzeRecordings}
+            onCancelAnalysis={cancelAnalysis}
           />
         )}
 
@@ -326,8 +413,8 @@ export default function HomePage() {
             recordings={recordings}
             activeRecordingId={activeRecId}
             analyzingId={analyzingId}
-            onSelectRecording={(id) => setActiveRecId(id)}
-            onRetryAnalysis={(rec) => requestAnalysis(rec, true)}
+            onSelectRecording={handleSelectRec}
+            onRetryAnalysis={handleRetryIntelligence}
           />
         )}
 
@@ -337,7 +424,7 @@ export default function HomePage() {
             rememberKey={rememberKey}
             onToggleRememberKey={handleToggleRememberKey}
             onApiKeyChange={handleApiKeyChange}
-            onVerifyKey={() => validateGeminiKey(apiKey, geminiModel)}
+            onVerifyKey={handleVerifyKey}
             languagePref={languagePref}
             onLanguageChange={setLanguagePref}
             includeTranscript={includeTranscript}
@@ -346,12 +433,7 @@ export default function HomePage() {
             totalAudioBytes={totalAudioBytes}
             swStatus={swStatus}
             online={online}
-            onClearAllData={async () => {
-              await clearAllRecordings();
-              setRecordings([]);
-              setActiveRecId(null);
-              showToast("ok", "Local IndexedDB vault cleared.");
-            }}
+            onClearAllData={handleClearAllData}
           />
         )}
       </main>
@@ -384,10 +466,10 @@ export default function HomePage() {
         </div>
       )}
 
-      {/* Four-Item Bottom Navigation Bar */}
+      {/* Four-Item Bottom Navigation Bar (solid surface avoids continuous GPU backdrop blur) */}
       <nav
         aria-label="Primary Navigation"
-        className="fixed bottom-3 left-1/2 z-40 flex w-[94%] max-w-md -translate-x-1/2 items-center justify-around rounded-2xl border border-emeraldAccent/20 bg-[#0b120e]/95 px-2 py-2 shadow-2xl backdrop-blur"
+        className="fixed bottom-3 left-1/2 z-40 flex w-[94%] max-w-md -translate-x-1/2 items-center justify-around rounded-2xl border border-emeraldAccent/20 bg-[#0b120e] px-2 py-2 shadow-2xl"
       >
         {(
           [

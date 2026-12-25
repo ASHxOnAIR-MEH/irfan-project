@@ -1,10 +1,14 @@
 import { PendantTelemetry } from "@/types/ambient";
-import { buildWavHeader, inspectWavBlob } from "@/services/wav";
+import { buildWavHeader, computeWaveformPeaksFromChunks } from "@/services/wav";
 import { saveRecording } from "@/services/db";
 
 export const PENDANT_HTTP_URL = "http://192.168.4.1/";
 export const PENDANT_WS_URL = "ws://192.168.4.1/ws";
 const PKT_MAGIC = 0x414d5031;
+// ESP32 RETRANSMIT_RETRY_MS is 1500ms; ACKing every 10 packets (~400ms) keeps a
+// 3.75x margin while cutting phone Wi-Fi TX radio wakeups by 60%.
+const ACK_EVERY_PACKETS = 10;
+const STATS_UI_THROTTLE_MS = 450;
 
 const CRC_TBL = new Uint32Array(256);
 for (let i = 0; i < 256; i++) {
@@ -17,6 +21,22 @@ export function crc32Bytes(u8: Uint8Array): number {
   let c = 0xffffffff;
   for (let i = 0; i < u8.length; i++) c = CRC_TBL[(c ^ u8[i]) & 0xff] ^ (c >>> 8);
   return (c ^ 0xffffffff) >>> 0;
+}
+
+function crc32UpdateSlice(crc: number, u8: Uint8Array, start: number, end: number): number {
+  let c = crc;
+  for (let i = start; i < end; i++) {
+    c = CRC_TBL[(c ^ u8[i]) & 0xff] ^ (c >>> 8);
+  }
+  return c;
+}
+
+function readU16LE(u8: Uint8Array, off: number): number {
+  return u8[off] | (u8[off + 1] << 8);
+}
+
+function readU32LE(u8: Uint8Array, off: number): number {
+  return (u8[off] | (u8[off + 1] << 8) | (u8[off + 2] << 16) | (u8[off + 3] << 24)) >>> 0;
 }
 
 export function isMixedContentRestricted(): boolean {
@@ -101,14 +121,33 @@ export function connectDirectPendant(callbacks: {
   let missingCount = 0;
   let expectedEnd: { sessionId: string; packetCount: number; sampleCount: number } | null = null;
   let finalizeNackSent = false;
-  const crcScratch = new Uint8Array(24 + 2048);
+  let finalizing = false;
+  let lastStatsPushMs = 0;
+  let lastReportedMissing = 0;
+  let lastTxMs = 0;
 
   const sendJson = (obj: Record<string, unknown>) => {
-    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+    if (ws.readyState === WebSocket.OPEN) {
+      lastTxMs = Date.now();
+      ws.send(JSON.stringify(obj));
+    }
   };
 
-  const tryFinalize = async () => {
-    if (!expectedEnd) return;
+  const resetSession = (sid: string) => {
+    activeSid = sid;
+    chunks.clear();
+    contiguousSeq = -1;
+    highestSeq = -1;
+    totalBytes = 0;
+    missingCount = 0;
+    lastReportedMissing = 0;
+    lastStatsPushMs = 0;
+    finalizeNackSent = false;
+    finalizing = false;
+  };
+
+  const tryFinalize = () => {
+    if (!expectedEnd || finalizing) return;
     if (chunks.size < expectedEnd.packetCount) {
       if (!finalizeNackSent && activeSid === expectedEnd.sessionId) {
         finalizeNackSent = true;
@@ -122,78 +161,105 @@ export function connectDirectPendant(callbacks: {
       }
       return;
     }
-    const ordered: ArrayBuffer[] = [];
+
+    finalizing = true;
+    const fin = expectedEnd;
+    expectedEnd = null;
+
+    const ordered: ArrayBuffer[] = new Array(fin.packetCount);
+    let orderedLen = 0;
     let pcmBytes = 0;
-    for (let i = 0; i < expectedEnd.packetCount; i++) {
+    for (let i = 0; i < fin.packetCount; i++) {
       const part = chunks.get(i);
       if (part) {
-        ordered.push(part);
+        ordered[orderedLen++] = part;
         pcmBytes += part.byteLength;
       }
     }
+    ordered.length = orderedLen;
+
+    // Free packet Map immediately before allocating Blob/IndexedDB write
+    chunks.clear();
+
+    const waveformPeaks = computeWaveformPeaksFromChunks(ordered, pcmBytes, 72);
     const header = buildWavHeader(pcmBytes);
     const wavBlob = new Blob([header, ...ordered], { type: "audio/wav" });
-    const parsed = await inspectWavBlob(wavBlob);
-    const recId = `pendant-${expectedEnd.sessionId}`;
-    await saveRecording({
+    ordered.length = 0;
+
+    const verifiedSize = wavBlob.size === fin.sampleCount * 2 + 44;
+    const durationSec = pcmBytes / (16000 * 2);
+    const recId = `pendant-${fin.sessionId}`;
+
+    void saveRecording({
       id: recId,
-      title: `Pendant ${expectedEnd.sessionId}`,
+      title: `Pendant ${fin.sessionId}`,
       createdAt: Date.now(),
-      durationSec: parsed.durationSec,
+      durationSec,
       sizeBytes: wavBlob.size,
-      sampleRate: parsed.sampleRate,
-      channels: parsed.channels,
-      bitsPerSample: parsed.bitsPerSample,
+      sampleRate: 16000,
+      channels: 1,
+      bitsPerSample: 16,
       source: "direct-stream",
-      verifiedSize: wavBlob.size === expectedEnd.sampleCount * 2 + 44,
+      verifiedSize,
       wavBlob,
-      waveformPeaks: parsed.waveformPeaks,
-    });
-    sendJson({
-      cmd: "STORAGE_CONFIRMED",
-      sessionId: expectedEnd.sessionId,
-      verified: wavBlob.size === expectedEnd.sampleCount * 2 + 44,
-      wavBytes: wavBlob.size,
-      packetCount: ordered.length,
-    });
-    expectedEnd = null;
-    callbacks.onCompleted(recId);
+      waveformPeaks,
+    })
+      .then(() => {
+        sendJson({
+          cmd: "STORAGE_CONFIRMED",
+          sessionId: fin.sessionId,
+          verified: verifiedSize,
+          wavBytes: wavBlob.size,
+          packetCount: orderedLen,
+        });
+        callbacks.onCompleted(recId);
+      })
+      .catch(() => {
+        callbacks.onError("Could not save recording on this device. Free some storage and try again.");
+      })
+      .finally(() => {
+        finalizing = false;
+      });
   };
 
   ws.onopen = () => {
     sendJson({ cmd: "GET_STATUS" });
-    pingTimer = setInterval(() => sendJson({ cmd: "PING", ts: Date.now() }), 3000);
+    // Only send PING when idle so active recording doesn't fire redundant radio wakeups
+    pingTimer = setInterval(() => {
+      if (Date.now() - lastTxMs >= 3000) {
+        sendJson({ cmd: "PING", ts: Date.now() });
+      }
+    }, 4000);
   };
 
-  ws.onmessage = async (ev) => {
+  ws.onmessage = (ev) => {
     if (typeof ev.data !== "string") {
       const ab = ev.data as ArrayBuffer;
       if (ab.byteLength < 28) return;
-      const dv = new DataView(ab);
-      if (dv.getUint32(0, true) !== PKT_MAGIC) return;
-      const sidNum = dv.getUint32(4, true);
-      const seq = dv.getUint32(8, true);
-      const payloadBytes = dv.getUint16(20, true);
-      const flags = dv.getUint16(22, true);
-      const expectedCrc = dv.getUint32(24, true);
+      const u8 = new Uint8Array(ab);
+      if (readU32LE(u8, 0) !== PKT_MAGIC) return;
+
+      const sidNum = readU32LE(u8, 4);
+      const seq = readU32LE(u8, 8);
+      const payloadBytes = readU16LE(u8, 20);
+      const flags = readU16LE(u8, 22);
+      const expectedCrc = readU32LE(u8, 24);
       if (28 + payloadBytes > ab.byteLength || payloadBytes > 2048) return;
 
-      crcScratch.set(new Uint8Array(ab, 0, 24), 0);
-      crcScratch.set(new Uint8Array(ab, 28, payloadBytes), 24);
-      if (crc32Bytes(crcScratch.subarray(0, 24 + payloadBytes)) !== expectedCrc) {
+      // Two-pass zero-copy CRC-32 directly over header[0..23] and PCM payload
+      let crc = crc32UpdateSlice(0xffffffff, u8, 0, 24);
+      crc = (crc32UpdateSlice(crc, u8, 28, 28 + payloadBytes) ^ 0xffffffff) >>> 0;
+      if (crc !== expectedCrc) {
         missingCount++;
         return;
       }
+
       const sid = "S" + sidNum.toString(16).toUpperCase().padStart(8, "0");
       if (activeSid !== sid) {
-        activeSid = sid;
-        chunks.clear();
-        contiguousSeq = -1;
-        highestSeq = -1;
-        totalBytes = 0;
-        missingCount = 0;
-        finalizeNackSent = false;
+        resetSession(sid);
       }
+
+      const isFinal = (flags & 1) !== 0;
       if (!chunks.has(seq)) {
         chunks.set(seq, ab.slice(28, 28 + payloadBytes));
         totalBytes += payloadBytes;
@@ -201,11 +267,21 @@ export function connectDirectPendant(callbacks: {
         if (seq > highestSeq) highestSeq = seq;
         while (chunks.has(contiguousSeq + 1)) contiguousSeq++;
       }
-      if (contiguousSeq >= 0 && (seq % 4 === 0 || (flags & 1) !== 0)) {
+
+      if (contiguousSeq >= 0 && (seq % ACK_EVERY_PACKETS === 0 || isFinal)) {
         sendJson({ cmd: "ACK_CHUNK", sessionId: sid, seq: contiguousSeq });
       }
-      callbacks.onAudioStats(totalBytes, chunks.size, missingCount);
-      await tryFinalize();
+
+      const now = performance.now();
+      if (isFinal || missingCount !== lastReportedMissing || now - lastStatsPushMs >= STATS_UI_THROTTLE_MS) {
+        lastStatsPushMs = now;
+        lastReportedMissing = missingCount;
+        callbacks.onAudioStats(totalBytes, chunks.size, missingCount);
+      }
+
+      if (expectedEnd !== null && chunks.size >= expectedEnd.packetCount) {
+        tryFinalize();
+      }
       return;
     }
 
@@ -227,17 +303,13 @@ export function connectDirectPendant(callbacks: {
           warningNearLimit: !!msg.warningNearLimit,
         });
       } else if (msg.type === "session_started") {
-        activeSid = msg.sessionId;
-        chunks.clear();
-        contiguousSeq = -1;
-        highestSeq = -1;
-        totalBytes = 0;
-        missingCount = 0;
+        resetSession(msg.sessionId);
         expectedEnd = null;
+        callbacks.onAudioStats(0, 0, 0);
       } else if (msg.type === "stream_end") {
         expectedEnd = { sessionId: msg.sessionId, packetCount: msg.packetCount || 0, sampleCount: msg.sampleCount || 0 };
         if (contiguousSeq >= 0) sendJson({ cmd: "ACK_CHUNK", sessionId: msg.sessionId, seq: contiguousSeq });
-        await tryFinalize();
+        tryFinalize();
       } else if (msg.type === "error") {
         callbacks.onError(msg.message || "Pendant reported an error.");
       }
@@ -251,13 +323,15 @@ export function connectDirectPendant(callbacks: {
   };
 
   ws.onclose = () => {
-    if (pingTimer) clearInterval(pingTimer);
+    if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
     callbacks.onClosed?.();
   };
 
   return {
     close: () => {
-      if (pingTimer) clearInterval(pingTimer);
+      if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+      chunks.clear();
+      expectedEnd = null;
       try { ws.close(); } catch {}
     },
     start: (durationSec = 0) => sendJson({ cmd: "START_RECORDING", durationSec }),

@@ -1,8 +1,7 @@
 "use client";
 
 import React, { useEffect, useRef, useState } from "react";
-import { motion } from "framer-motion";
-import { Radio, FileAudio, Play, Square, Sparkles, Upload, Loader2, Unplug, AlertTriangle, Wifi, Copy, Check } from "lucide-react";
+import { Radio, FileAudio, Play, Square, Sparkles, Upload, Loader2, Unplug, AlertTriangle, Wifi, Copy, Check, X } from "lucide-react";
 import { PendantTelemetry, StoredRecording } from "@/types/ambient";
 import { formatDuration } from "@/services/wav";
 
@@ -29,11 +28,12 @@ interface PendantScreenProps {
   onStart: (durationSec: number) => void;
   onStop: () => void;
   onAnalyze: (rec: StoredRecording) => void;
+  onCancelAnalysis: () => void;
   onImportFiles: (files: FileList) => Promise<void>;
   onOpenIntelligence: () => void;
 }
 
-export function PendantScreen({
+export const PendantScreen = React.memo(function PendantScreen({
   telemetry,
   connected,
   connecting,
@@ -48,6 +48,7 @@ export function PendantScreen({
   onStart,
   onStop,
   onAnalyze,
+  onCancelAnalysis,
   onImportFiles,
   onOpenIntelligence,
 }: PendantScreenProps) {
@@ -56,7 +57,7 @@ export function PendantScreen({
   const [copiedPw, setCopiedPw] = useState(false);
   const isRecording = telemetry.state === "RECORDING" || telemetry.state === "RECONNECTING";
   const isSaving = telemetry.state === "FINALIZING";
-  const rmsPercent = Math.min(100, Math.max(4, Math.round(((telemetry.rms || 0) / 5000) * 100)));
+  const rmsScale = Math.min(1, Math.max(0.04, (telemetry.rms || 0) / 5000));
 
   const copyWifiPassword = async () => {
     try {
@@ -96,26 +97,27 @@ export function PendantScreen({
         >
           <span
             className={`h-2 w-2 rounded-full ${
-              isRecording ? "animate-pulse bg-recRed" : connected ? "bg-emeraldAccent" : "bg-titanium/50"
+              isRecording ? "bg-recRed" : connected ? "bg-emeraldAccent" : "bg-titanium/50"
             }`}
           />
           {isRecording ? "Recording" : isSaving ? "Saving" : connected ? "Connected" : connecting ? "Connecting" : "Not connected"}
         </span>
       </div>
 
-      <motion.div
-        initial={{ opacity: 0, y: 8 }}
-        animate={{ opacity: 1, y: 0 }}
-        className="relative overflow-hidden rounded-3xl border border-emeraldAccent/20 bg-gradient-to-b from-[#132018] to-surface p-6 shadow-glow"
-      >
+      <div className="relative overflow-hidden rounded-3xl border border-emeraldAccent/20 bg-gradient-to-b from-[#132018] to-surface p-6">
         <div className="flex flex-col items-center text-center">
           <div className="relative mb-4 flex h-40 w-40 items-center justify-center">
-            <motion.div
-              animate={isRecording ? { scale: [1, 1.08, 1], opacity: [0.35, 0.75, 0.35] } : { opacity: 0.25 }}
-              transition={{ repeat: Infinity, duration: 1.8 }}
-              className={`absolute inset-2 rounded-full blur-xl ${isRecording ? "bg-recRed/40" : "bg-emeraldAccent/30"}`}
+            <div
+              className={`ambient-halo pointer-events-none absolute inset-0 rounded-full ${
+                isRecording ? "ambient-halo-recording" : "opacity-55"
+              }`}
+              style={{
+                background: isRecording
+                  ? "radial-gradient(circle, rgba(255,69,69,0.42) 0%, rgba(255,69,69,0.12) 45%, transparent 70%)"
+                  : "radial-gradient(circle, rgba(0,229,138,0.28) 0%, rgba(0,229,138,0.08) 45%, transparent 70%)",
+              }}
             />
-            <svg viewBox="0 0 180 180" className="relative h-36 w-36 drop-shadow-2xl" aria-label="Ambient Pendant">
+            <svg viewBox="0 0 180 180" className="relative h-36 w-36" aria-label="Ambient Pendant">
               <defs>
                 <linearGradient id="chassisGrad" x1="0" y1="0" x2="1" y2="1">
                   <stop offset="0%" stopColor="#1f2c25" />
@@ -216,7 +218,10 @@ export function PendantScreen({
                 {formatDuration((telemetry.elapsedMs || 0) / 1000)}
               </p>
               <div className="h-2 w-full overflow-hidden rounded-full bg-surface">
-                <div className="h-full bg-emeraldAccent transition-all duration-150" style={{ width: `${rmsPercent}%` }} />
+                <div
+                  className="h-full origin-left bg-emeraldAccent transition-transform duration-150 ease-out"
+                  style={{ transform: `scaleX(${rmsScale})` }}
+                />
               </div>
               {telemetry.warningNearLimit && (
                 <p className="rounded-xl border border-amber-400/40 bg-amber-950/30 px-2.5 py-1.5 text-[11px] font-semibold text-amber-200">
@@ -253,7 +258,7 @@ export function PendantScreen({
             }
           }}
         />
-      </motion.div>
+      </div>
 
       <div className="rounded-2xl border border-titanium/15 bg-surface p-4">
         <div className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-titanium">
@@ -269,7 +274,7 @@ export function PendantScreen({
                 {lastRecording.report ? " · Analyzed" : ""}
               </p>
             </div>
-            {audioUrl && <audio controls preload="auto" src={audioUrl} className="w-full" />}
+            {audioUrl && <audio controls preload="metadata" src={audioUrl} className="w-full" />}
             {lastRecording.report ? (
               <button
                 type="button"
@@ -278,15 +283,32 @@ export function PendantScreen({
               >
                 <Sparkles className="h-4 w-4" /> View analysis
               </button>
+            ) : analyzing ? (
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  disabled
+                  className="flex-1 inline-flex items-center justify-center gap-2 rounded-xl bg-emeraldAccent/70 px-4 py-2.5 text-xs font-bold text-obsidian"
+                >
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Analyzing...
+                </button>
+                <button
+                  type="button"
+                  onClick={onCancelAnalysis}
+                  className="inline-flex items-center justify-center gap-1 rounded-xl border border-titanium/30 bg-obsidian px-3.5 py-2.5 text-xs font-semibold text-ice"
+                >
+                  <X className="h-3.5 w-3.5" /> Cancel
+                </button>
+              </div>
             ) : (
               <button
                 type="button"
                 onClick={() => onAnalyze(lastRecording)}
-                disabled={analyzing}
-                className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emeraldAccent px-4 py-2.5 text-xs font-bold text-obsidian disabled:opacity-50"
+                className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emeraldAccent px-4 py-2.5 text-xs font-bold text-obsidian"
               >
-                {analyzing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
-                {analyzing ? "Analyzing..." : "Analyze recording"}
+                <Sparkles className="h-4 w-4" />
+                Analyze recording
               </button>
             )}
           </div>
@@ -325,4 +347,4 @@ export function PendantScreen({
       </div>
     </div>
   );
-}
+});

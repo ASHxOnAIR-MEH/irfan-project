@@ -34,18 +34,10 @@ export async function validateGeminiKey(apiKey: string, model: string): Promise<
       signal: AbortSignal.timeout(15_000),
     });
     if (res.ok) {
-      const listRes = await fetch("https://generativelanguage.googleapis.com/v1beta/models?pageSize=20", {
-        method: "GET",
-        headers: { "x-goog-api-key": key },
-        signal: AbortSignal.timeout(15_000),
-      }).catch(() => null);
-      const listJson = listRes && listRes.ok ? await listRes.json().catch(() => null) : null;
-      const count = Array.isArray(listJson?.models) ? listJson.models.length : undefined;
       return {
         ok: true,
         modelVerified: true,
-        modelsCount: count,
-        message: `Key active and ${cleanModel} ready${count ? ` (${count}+ models accessible)` : ""}.`,
+        message: "API key verified and ready.",
       };
     }
 
@@ -72,10 +64,54 @@ export async function validateGeminiKey(apiKey: string, model: string): Promise<
   }
 }
 
-// Google Gemini REST inline request limit is ~20 MB including JSON wrapper + Base64 (+33%).
-// 13.5 MB binary -> ~18.0 MB base64 + prompt leaves comfortable margin below 20 MB; larger WAVs use Files API resumable upload.
+// Prefer binary resumable upload above ~1.5 MB (~47 s of 16 kHz mono WAV) so phones avoid
+// base64 encoding spikes, giant UTF-16 JSON strings, and extra cellular upload overhead.
+// Falls back to zero-copy Blob inline upload up to 13.5 MB if the upload header is blocked.
+const PREFERRED_INLINE_AUDIO_BYTES = 1_500_000;
 const MAX_INLINE_AUDIO_BYTES = 13_500_000;
 const MAX_FILE_UPLOAD_BYTES = 100_000_000;
+
+function combineAbortSignals(userSignal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  if (!userSignal) return timeoutSignal;
+  if (typeof AbortSignal.any === "function") {
+    return AbortSignal.any([userSignal, timeoutSignal]);
+  }
+  const ctrl = new AbortController();
+  const onAbort = () => ctrl.abort(userSignal.reason ?? timeoutSignal.reason);
+  if (userSignal.aborted) {
+    ctrl.abort(userSignal.reason);
+  } else {
+    userSignal.addEventListener("abort", onAbort, { once: true });
+    timeoutSignal.addEventListener("abort", onAbort, { once: true });
+  }
+  return ctrl.signal;
+}
+
+class NonFatalUploadError extends Error {
+  constructor(msg: string) {
+    super(msg);
+    this.name = "NonFatalUploadError";
+  }
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException("Analysis cancelled.", "AbortError"));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException("Analysis cancelled.", "AbortError"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 function blobToBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -116,29 +152,44 @@ function buildPrompt(includeTranscript: boolean, languagePref: LanguagePreferenc
   ].join("\n");
 }
 
-async function uploadToGeminiFilesApi(apiKey: string, wavBlob: Blob, displayName: string): Promise<{ uri: string; name: string }> {
+async function uploadToGeminiFilesApi(
+  apiKey: string,
+  wavBlob: Blob,
+  displayName: string,
+  userSignal?: AbortSignal
+): Promise<{ uri: string; name: string }> {
   const mimeType = wavBlob.type || "audio/wav";
-  const startRes = await fetch("https://generativelanguage.googleapis.com/upload/v1beta/files", {
-    method: "POST",
-    headers: {
-      "x-goog-api-key": apiKey,
-      "X-Goog-Upload-Protocol": "resumable",
-      "X-Goog-Upload-Command": "start",
-      "X-Goog-Upload-Header-Content-Length": String(wavBlob.size),
-      "X-Goog-Upload-Header-Content-Type": mimeType,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ file: { display_name: displayName } }),
-  });
+  let startRes: Response;
+  try {
+    startRes = await fetch("https://generativelanguage.googleapis.com/upload/v1beta/files", {
+      method: "POST",
+      headers: {
+        "x-goog-api-key": apiKey,
+        "X-Goog-Upload-Protocol": "resumable",
+        "X-Goog-Upload-Command": "start",
+        "X-Goog-Upload-Header-Content-Length": String(wavBlob.size),
+        "X-Goog-Upload-Header-Content-Type": mimeType,
+        "Content-Type": "application/json",
+      },
+      signal: combineAbortSignals(userSignal, 30_000),
+      body: JSON.stringify({ file: { display_name: displayName } }),
+    });
+  } catch (e) {
+    if (userSignal?.aborted) throw new DOMException("Analysis cancelled.", "AbortError");
+    throw new NonFatalUploadError((e as Error)?.message || "Upload session blocked.");
+  }
 
   if (!startRes.ok) {
-    const errTxt = await startRes.text();
-    throw new Error(`AI service Files API start failed (${startRes.status}): ${errTxt.slice(0, 220)}`);
+    const errTxt = await startRes.text().catch(() => "");
+    if (startRes.status === 401 || startRes.status === 403 || startRes.status === 429) {
+      throw new Error(`AI service Files API rejected (${startRes.status}): ${errTxt.slice(0, 180)}`);
+    }
+    throw new NonFatalUploadError(`AI service Files API start failed (${startRes.status}): ${errTxt.slice(0, 220)}`);
   }
 
   const uploadUrl = startRes.headers.get("X-Goog-Upload-URL") || startRes.headers.get("x-goog-upload-url");
   if (!uploadUrl) {
-    throw new Error("AI service Files API did not return X-Goog-Upload-URL.");
+    throw new NonFatalUploadError("AI service Files API did not return X-Goog-Upload-URL.");
   }
 
   const putRes = await fetch(uploadUrl, {
@@ -148,11 +199,12 @@ async function uploadToGeminiFilesApi(apiKey: string, wavBlob: Blob, displayName
       "X-Goog-Upload-Offset": "0",
       "Content-Type": mimeType,
     },
+    signal: combineAbortSignals(userSignal, 120_000),
     body: wavBlob,
   });
 
   if (!putRes.ok) {
-    const errTxt = await putRes.text();
+    const errTxt = await putRes.text().catch(() => "");
     throw new Error(`AI service Files API upload failed (${putRes.status}): ${errTxt.slice(0, 220)}`);
   }
 
@@ -162,13 +214,15 @@ async function uploadToGeminiFilesApi(apiKey: string, wavBlob: Blob, displayName
     throw new Error("AI service Files API response missing file URI/name.");
   }
 
-  // Poll briefly if file state is PROCESSING
+  // Poll with gentle backoff so the cellular radio stays cool while processing
   let state = fileObj.state;
   let attempts = 0;
-  while (state === "PROCESSING" && attempts < 20) {
-    await new Promise((r) => setTimeout(r, 1500));
+  const pollDelays = [1500, 2500, 3000];
+  while (state === "PROCESSING" && attempts < 18) {
+    await sleepAbortable(pollDelays[Math.min(attempts, pollDelays.length - 1)], userSignal);
     const stRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/${fileObj.name}`, {
       headers: { "x-goog-api-key": apiKey },
+      signal: combineAbortSignals(userSignal, 15_000),
     });
     if (stRes.ok) {
       const stData = await stRes.json();
@@ -188,6 +242,7 @@ export async function analyzeRecordingWithGemini(params: {
   title: string;
   includeTranscript: boolean;
   languagePref: LanguagePreference;
+  signal?: AbortSignal;
 }): Promise<IntelligenceReport> {
   const apiKey = params.apiKey.trim();
   if (!apiKey) {
@@ -233,18 +288,59 @@ export async function analyzeRecordingWithGemini(params: {
     },
   };
 
-  let mediaPart: Record<string, unknown>;
+  const generationConfig: Record<string, unknown> = {
+    responseMimeType: "application/json",
+    responseSchema,
+    temperature: 0.2,
+    maxOutputTokens: params.includeTranscript ? 8192 : 2048,
+    ...(model === "gemini-2.5-flash-lite" ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
+  };
+
+  let requestBody: BodyInit;
   let uploadedFileName: string | null = null;
 
-  // Estimate base64 + JSON envelope overhead accurately
+  const canTryFilesApi = params.wavBlob.size > PREFERRED_INLINE_AUDIO_BYTES;
   const estimatedInlineEnvelopeBytes = Math.ceil((params.wavBlob.size * 4) / 3) + prompt.length + 1024;
-  if (params.wavBlob.size <= MAX_INLINE_AUDIO_BYTES && estimatedInlineEnvelopeBytes < 19_000_000) {
+  const canUseInline = params.wavBlob.size <= MAX_INLINE_AUDIO_BYTES && estimatedInlineEnvelopeBytes < 19_000_000;
+
+  let usedFilesApi = false;
+  if (canTryFilesApi) {
+    try {
+      const uploaded = await uploadToGeminiFilesApi(apiKey, params.wavBlob, params.title, params.signal);
+      uploadedFileName = uploaded.name;
+      requestBody = JSON.stringify({
+        contents: [{ parts: [{ text: prompt }, { fileData: { mimeType, fileUri: uploaded.uri } }] }],
+        generationConfig,
+      });
+      usedFilesApi = true;
+    } catch (err) {
+      if (!(err instanceof NonFatalUploadError) || !canUseInline) {
+        throw err;
+      }
+      // Header blocked by CORS or transient start error: fall back cleanly to zero-copy Blob inline body
+    }
+  }
+
+  if (!usedFilesApi) {
+    if (!canUseInline) {
+      throw new Error("This recording is too large for inline upload. Retry on a stable internet connection.");
+    }
     const b64 = await blobToBase64(params.wavBlob);
-    mediaPart = { inlineData: { mimeType, data: b64 } };
-  } else {
-    const uploaded = await uploadToGeminiFilesApi(apiKey, params.wavBlob, params.title);
-    uploadedFileName = uploaded.name;
-    mediaPart = { fileData: { mimeType, fileUri: uploaded.uri } };
+    // Assemble JSON as a Blob so V8 never scans/copies the multi-megabyte base64 string via JSON.stringify
+    requestBody = new Blob(
+      [
+        '{"contents":[{"parts":[{"text":',
+        JSON.stringify(prompt),
+        '},{"inlineData":{"mimeType":',
+        JSON.stringify(mimeType),
+        ',"data":"',
+        b64,
+        '"}}]}],"generationConfig":',
+        JSON.stringify(generationConfig),
+        "}",
+      ],
+      { type: "application/json" }
+    );
   }
 
   try {
@@ -254,16 +350,8 @@ export async function analyzeRecordingWithGemini(params: {
         "x-goog-api-key": apiKey,
         "Content-Type": "application/json",
       },
-      signal: AbortSignal.timeout(120_000),
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }, mediaPart] }],
-        generationConfig: {
-          responseMimeType: "application/json",
-          responseSchema,
-          temperature: 0.2,
-          maxOutputTokens: params.includeTranscript ? 8192 : 2048,
-        },
-      }),
+      signal: combineAbortSignals(params.signal, 120_000),
+      body: requestBody!,
     });
 
     if (!res.ok) {

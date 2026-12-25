@@ -22,7 +22,7 @@ interface SettingsScreenProps {
   onClearAllData: () => Promise<void>;
 }
 
-export function SettingsScreen({
+export const SettingsScreen = React.memo(function SettingsScreen({
   apiKey,
   rememberKey,
   onToggleRememberKey,
@@ -292,4 +292,4 @@ export function SettingsScreen({
       )}
     </div>
   );
-}
+});

@@ -32,7 +32,7 @@ function toMarkdown(rec: StoredRecording): string {
   ].join("\n");
 }
 
-export function IntelligenceScreen({
+export const IntelligenceScreen = React.memo(function IntelligenceScreen({
   recordings,
   activeRecordingId,
   analyzingId,
@@ -156,7 +156,7 @@ export function IntelligenceScreen({
       )}
     </div>
   );
-}
+});
 
 function ReportBlock({ title, body, mono }: { title: string; body: string; mono?: boolean }) {
   return (
